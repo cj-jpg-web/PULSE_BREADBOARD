@@ -2,6 +2,7 @@ pub mod diode;
 pub mod graph;
 pub mod linalg;
 pub mod mna;
+pub mod multimeter;
 pub mod transient;
 pub mod types;
 
@@ -15,6 +16,7 @@ pub use linalg::{max_residual, solve_linear_system, LinearSolveError};
 pub use mna::{
     solve_dc, verify_kcl_kvl, ComponentOperatingState, DcSolution, KclKvlReport, SolverConfig,
 };
+pub use multimeter::{measure_impedance, ImpedanceMeasurementResult, MultimeterConfig};
 pub use transient::{
     run_transient, BatchStepOutcome, CapacitorState, IntegrationMethod, ParameterUpdate,
     ParameterUpdateOutcome, SessionSnapshot, StateReconciliationReport, TransientConfig,
@@ -32,10 +34,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn engine_status_reports_m1_3_wasm_worker() {
+    fn engine_status_reports_m1_5_instruments_viz() {
         let status = engine_status();
         assert_eq!(status.engine_name, "pulse-circuit-core");
-        assert_eq!(status.stage, "m1.3-wasm-worker");
+        assert_eq!(status.stage, "m1.5-instruments-viz");
         assert_eq!(status.schema_version, PROJECT_SCHEMA_VERSION);
         assert!(status.mna_solver_ready);
         assert_eq!(status.supported_measurement_modes.len(), 4);
@@ -72,7 +74,11 @@ mod tests {
             "firmware": { "target": "atmega328p" }
         }"#;
         let res = validate_project_envelope(valid);
-        assert!(res.ok, "Expected valid envelope, got errors: {:?}", res.errors);
+        assert!(
+            res.ok,
+            "Expected valid envelope, got errors: {:?}",
+            res.errors
+        );
         assert_eq!(res.schema_version, Some(1));
         assert!(res.errors.is_empty());
     }

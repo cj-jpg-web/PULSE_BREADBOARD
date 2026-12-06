@@ -17,6 +17,7 @@ import { ComponentSvgRenderer } from './renderers/ComponentSvgRenderer';
 import { StudioBreadboardSvg } from './renderers/StudioBreadboardSvg';
 import type { StudioToolMode } from './StudioToolbar';
 import { useSvgViewport } from './useSvgViewport';
+import { computeCurrentAnimation, voltageToColor } from './vizMath';
 
 export interface TerminalEndpoint {
   componentInstanceId: string;
@@ -32,6 +33,11 @@ interface StudioCanvasProps {
   selectedComponentId: string | null;
   selectedWireId: string | null;
   operatingStates: Record<string, ComponentOperatingStateData>;
+  showVoltageOverlay?: boolean;
+  terminalVoltages?: Record<string, number> | null;
+  wireCurrents?: Record<string, number> | null;
+  probeMarkers?: { red?: TerminalEndpoint | null; black?: TerminalEndpoint | null };
+  probePickActive?: 'red' | 'black' | null;
   onSelectComponent: (id: string | null) => void;
   onSelectWire: (id: string | null) => void;
   onDropNewComponent: (definitionId: string, worldX: number, worldY: number) => void;
@@ -47,7 +53,7 @@ function endpointKey(ep: TerminalEndpoint): string {
   return `${ep.componentInstanceId}:${ep.pinId}`;
 }
 
-export const StudioCanvas: React.FC<StudioCanvasProps> = ({
+export const StudioCanvas: React.FC<StudioCanvasProps> = React.memo(({
   project,
   registry,
   toolMode,
@@ -56,6 +62,11 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
   selectedComponentId,
   selectedWireId,
   operatingStates,
+  showVoltageOverlay = false,
+  terminalVoltages,
+  wireCurrents,
+  probeMarkers,
+  probePickActive = null,
   onSelectComponent,
   onSelectWire,
   onDropNewComponent,
@@ -247,6 +258,8 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
             hoveredGroupId={hoveredGroupId}
             hoveredTerminalKey={hoveredTerminalKey}
             wireStartKey={wireStartKey}
+            showVoltageOverlay={showVoltageOverlay}
+            terminalVoltages={terminalVoltages}
             onSelectBoard={() => {
               onSelectWire(null);
               onSelectComponent(board.instanceId);
@@ -323,17 +336,23 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
           );
         })}
 
-        {/* Layer 3: Committed Wires (non-blocking in Wire mode so multi-branch pin/hole clicks always hit terminals) */}
+        {/* Layer 3: Committed Wires (non-blocking in Wire/Probe mode so pin/hole clicks always hit terminals) */}
         {project.connections.map((w) => {
           const geom = buildWireSvgPath(w);
           if (!geom) return null;
           const isSelected = selectedWireId === w.id;
+          const anim = computeCurrentAnimation(w, wireCurrents);
+          const animDur = anim.active ? `${(24 / anim.speedPxPerSec).toFixed(2)}s` : '1s';
           return (
             <g
               key={w.id}
               data-wire-id={w.id}
+              data-wire-kind={w.wireKind ?? 'ideal'}
+              data-current-active={anim.active ? 'true' : 'false'}
+              data-current-dir={String(anim.direction)}
               style={{
-                pointerEvents: toolMode === 'wire' || wireStart ? 'none' : 'auto',
+                pointerEvents:
+                  toolMode === 'wire' || wireStart || probePickActive ? 'none' : 'auto',
               }}
               className="cursor-pointer"
               onClick={(e) => {
@@ -366,6 +385,56 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
                 strokeLinejoin="round"
                 strokeDasharray={w.wireKind === 'resistive' ? '6 3' : undefined}
               />
+              {anim.active && (
+                <path
+                  d={geom.d}
+                  fill="none"
+                  stroke="#fef08a"
+                  strokeWidth={2.5}
+                  strokeLinecap="round"
+                  strokeDasharray="2 10"
+                  style={{ pointerEvents: 'none' }}
+                >
+                  <animate
+                    attributeName="stroke-dashoffset"
+                    from={anim.direction >= 0 ? '24' : '0'}
+                    to={anim.direction >= 0 ? '0' : '24'}
+                    dur={animDur}
+                    repeatCount="indefinite"
+                  />
+                </path>
+              )}
+              {(w.wireKind === 'current_probe' || (w.wireKind === 'resistive' && anim.identifiable)) && (
+                <g
+                  transform={`translate(${geom.mid.x - 27}, ${geom.mid.y - 18})`}
+                  style={{ pointerEvents: 'none' }}
+                  data-wire-current-badge={w.id}
+                >
+                  <rect
+                    x={0}
+                    y={0}
+                    width={54}
+                    height={14}
+                    rx={4}
+                    fill="#0f172a"
+                    opacity={0.9}
+                    stroke={anim.active ? '#facc15' : '#64748b'}
+                    strokeWidth={0.9}
+                  />
+                  <text
+                    x={27}
+                    y={9.8}
+                    textAnchor="middle"
+                    fill={anim.active ? '#fef08a' : '#cbd5e1'}
+                    fontSize="7.2"
+                    fontWeight="700"
+                    fontFamily="ui-monospace, monospace"
+                  >
+                    {anim.direction < 0 ? '← ' : anim.direction > 0 ? '→ ' : ''}
+                    {anim.label}
+                  </text>
+                </g>
+              )}
               {isSelected && (
                 <circle
                   cx={geom.mid.x}
@@ -432,6 +501,107 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
             );
           })()}
 
+        {/* Layer 4B: Toggleable Node Voltage Overlay */}
+        {showVoltageOverlay && (
+          <g style={{ pointerEvents: 'none' }} data-testid="node-voltage-overlay">
+            {(() => {
+              const seenCoords = new Set<string>();
+              const badges: React.ReactNode[] = [];
+              const pushBadge = (key: string, xy: { x: number; y: number } | null) => {
+                if (!xy) return;
+                const coordKey = `${Math.round(xy.x)}:${Math.round(xy.y)}`;
+                if (seenCoords.has(coordKey)) return;
+                seenCoords.add(coordKey);
+                const rawV = terminalVoltages?.[key];
+                const solved = typeof rawV === 'number' && Number.isFinite(rawV);
+                const color = voltageToColor(rawV);
+                const label = solved ? `${rawV.toFixed(2)}V` : 'UNDEF';
+                badges.push(
+                  <g
+                    key={`vpill-${key}`}
+                    transform={`translate(${xy.x}, ${xy.y})`}
+                    data-voltage-badge={key}
+                  >
+                    <circle cx={0} cy={0} r={5.5} fill="none" stroke={color} strokeWidth={1.8} />
+                    <rect
+                      x={7}
+                      y={-13}
+                      width={38}
+                      height={12}
+                      rx={3}
+                      fill="#0f172a"
+                      opacity={0.9}
+                      stroke={color}
+                      strokeWidth={0.9}
+                    />
+                    <text
+                      x={26}
+                      y={-4.5}
+                      textAnchor="middle"
+                      fill={color}
+                      fontSize="7"
+                      fontWeight="700"
+                      fontFamily="ui-monospace, monospace"
+                    >
+                      {label}
+                    </text>
+                  </g>
+                );
+              };
+
+              for (const comp of regularComponents) {
+                const def = registry.get(comp.definitionId);
+                if (!def) continue;
+                for (const pin of def.footprint.pins) {
+                  const key = `${comp.instanceId}:${pin.id}`;
+                  pushBadge(key, resolveEndpointXY({ componentInstanceId: comp.instanceId, pinId: pin.id }));
+                }
+              }
+              for (const w of project.connections) {
+                pushBadge(endpointKey(w.from), resolveEndpointXY(w.from));
+                pushBadge(endpointKey(w.to), resolveEndpointXY(w.to));
+              }
+              return badges;
+            })()}
+          </g>
+        )}
+
+        {/* Layer 5: Multimeter Probe Markers */}
+        {probeMarkers && (
+          <g style={{ pointerEvents: 'none' }} data-testid="multimeter-probe-markers">
+            {probeMarkers.red &&
+              (() => {
+                const xy = resolveEndpointXY(probeMarkers.red);
+                if (!xy) return null;
+                return (
+                  <g transform={`translate(${xy.x}, ${xy.y})`} data-probe-marker="red">
+                    <circle cx={0} cy={0} r={8.5} fill="none" stroke="#dc2626" strokeWidth={2.2} />
+                    <path d="M 2 -2 L 16 -22 L 22 -18 L 6 1 Z" fill="#dc2626" stroke="#ffffff" strokeWidth={1} />
+                    <rect x={14} y={-32} width={28} height={13} rx={3} fill="#dc2626" />
+                    <text x={28} y={-23} textAnchor="middle" fill="#ffffff" fontSize="7.5" fontWeight="800">
+                      RED +
+                    </text>
+                  </g>
+                );
+              })()}
+            {probeMarkers.black &&
+              (() => {
+                const xy = resolveEndpointXY(probeMarkers.black);
+                if (!xy) return null;
+                return (
+                  <g transform={`translate(${xy.x}, ${xy.y})`} data-probe-marker="black">
+                    <circle cx={0} cy={0} r={8.5} fill="none" stroke="#1e293b" strokeWidth={2.2} />
+                    <path d="M -2 -2 L -16 -22 L -22 -18 L -6 1 Z" fill="#0f172a" stroke="#ffffff" strokeWidth={1} />
+                    <rect x={-42} y={-32} width={28} height={13} rx={3} fill="#0f172a" />
+                    <text x={-28} y={-23} textAnchor="middle" fill="#ffffff" fontSize="7.5" fontWeight="800">
+                      BLK -
+                    </text>
+                  </g>
+                );
+              })()}
+          </g>
+        )}
+
         {/* Floating Terminal Tooltip */}
         {hoveredTerminal && cursorWorld && (
           <g
@@ -453,10 +623,38 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
         )}
       </svg>
 
-      {/* Bottom-left Wire Drawing Hint */}
-      {wireStart && (
-        <div className="pointer-events-none absolute bottom-3 left-3 rounded-lg border border-sky-200 bg-white/95 px-3 py-1.5 text-xs font-semibold text-sky-900 shadow-md">
-          Wiring from <code className="font-mono">{wireStart.componentInstanceId}:{wireStart.pinId}</code> → click destination pin/hole (Esc to cancel)
+      {/* Bottom-left Wire Drawing or Probe Pick Hint */}
+      {probePickActive ? (
+        <div
+          data-testid="probe-pick-banner"
+          className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 rounded-lg border border-amber-300 bg-amber-50/95 px-3 py-1.5 text-xs font-bold text-amber-950 shadow-md"
+        >
+          Click any component pin or breadboard hole to place Multimeter{' '}
+          <span className={probePickActive === 'red' ? 'text-red-700' : 'text-slate-900'}>
+            {probePickActive === 'red' ? 'RED (+)' : 'BLACK (-)'}
+          </span>{' '}
+          probe (Esc to cancel)
+        </div>
+      ) : (
+        wireStart && (
+          <div className="pointer-events-none absolute bottom-3 left-3 rounded-lg border border-sky-200 bg-white/95 px-3 py-1.5 text-xs font-semibold text-sky-900 shadow-md">
+            Wiring from <code className="font-mono">{wireStart.componentInstanceId}:{wireStart.pinId}</code> → click destination pin/hole (Esc to cancel)
+          </div>
+        )
+      )}
+
+      {/* Node Voltage Overlay Legend */}
+      {showVoltageOverlay && (
+        <div
+          data-testid="voltage-overlay-legend"
+          className="pointer-events-none absolute top-3 right-3 z-20 flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-950/90 px-2.5 py-1 text-[10px] font-semibold text-slate-200 shadow"
+        >
+          <span className="text-slate-400">V_node:</span>
+          <span style={{ color: '#64748b' }}>● UNDEF</span>
+          <span style={{ color: voltageToColor(0) }}>● 0V</span>
+          <span style={{ color: voltageToColor(3.3) }}>● 3.3V</span>
+          <span style={{ color: voltageToColor(5.0) }}>● 5V</span>
+          <span style={{ color: voltageToColor(9.0) }}>● 9V+</span>
         </div>
       )}
 
@@ -497,4 +695,4 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = ({
       </div>
     </div>
   );
-};
+});

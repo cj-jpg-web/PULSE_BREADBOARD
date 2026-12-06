@@ -1,8 +1,10 @@
 import React, { useRef, useState } from 'react';
 import {
+  Activity,
   Cable,
   Copy,
   Download,
+  Eye,
   FilePlus2,
   FolderOpen,
   MousePointer2,
@@ -60,6 +62,10 @@ interface StudioToolbarProps {
   onImportJson: (jsonText: string) => void;
   workerReady: boolean;
   statusBanner: string;
+  showVoltageOverlay: boolean;
+  onToggleVoltageOverlay: () => void;
+  showInstruments: boolean;
+  onToggleInstruments: () => void;
 }
 
 export const StudioToolbar: React.FC<StudioToolbarProps> = ({
@@ -91,6 +97,10 @@ export const StudioToolbar: React.FC<StudioToolbarProps> = ({
   onImportJson,
   workerReady,
   statusBanner,
+  showVoltageOverlay,
+  onToggleVoltageOverlay,
+  showInstruments,
+  onToggleInstruments,
 }) => {
   const [loadMenuOpen, setLoadMenuOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -256,6 +266,34 @@ export const StudioToolbar: React.FC<StudioToolbarProps> = ({
         >
           {statusBanner}
         </span>
+
+        <button
+          type="button"
+          data-testid="toggle-voltage-overlay"
+          onClick={onToggleVoltageOverlay}
+          className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-semibold ${
+            showVoltageOverlay
+              ? 'border-sky-600 bg-sky-50 text-sky-900'
+              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+          }`}
+          title="Toggle Node Voltage Overlay"
+        >
+          <Eye className="h-3.5 w-3.5" /> Voltages
+        </button>
+
+        <button
+          type="button"
+          data-testid="toggle-instruments"
+          onClick={onToggleInstruments}
+          className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-semibold ${
+            showInstruments
+              ? 'border-slate-900 bg-slate-900 text-white'
+              : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+          }`}
+          title="Toggle Virtual Instruments Dock"
+        >
+          <Activity className="h-3.5 w-3.5" /> Instruments
+        </button>
       </div>
 
       {/* Right: Project Persistence */}

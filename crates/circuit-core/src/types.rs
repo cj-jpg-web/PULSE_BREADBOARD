@@ -4,7 +4,7 @@ pub const PROJECT_SCHEMA_VERSION: u32 = 1;
 pub const RESPONSE_SCHEMA_VERSION: u32 = 1;
 pub const ENGINE_NAME: &str = "pulse-circuit-core";
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const ENGINE_STAGE: &str = "m1.3-wasm-worker";
+pub const ENGINE_STAGE: &str = "m1.5-instruments-viz";
 
 /// Explicit fidelity classification required for every component electrical model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -2,6 +2,7 @@ import React from 'react';
 import type { ComponentDefinition, PlacedComponentV1 } from '../../schema/types';
 import type { ComponentOperatingStateData } from '../../sim/protocol';
 import { PITCH_PX } from '../geometry';
+import { computeCapacitorDisplay, formatChargeCompact } from '../vizMath';
 
 interface ComponentSvgRendererProps {
   instance: PlacedComponentV1;
@@ -92,34 +93,97 @@ export const ComponentSvgRenderer: React.FC<ComponentSvgRendererProps> = ({
 
       case 'capacitor': {
         const cap = Number(p.capacitanceF ?? 100e-6);
+        const initV = Number(p.initialVoltageV ?? 0);
+        const capOp = operatingState?.kind === 'capacitor' ? operatingState : null;
+        const capViz = computeCapacitorDisplay(cap, initV, capOp?.voltage_v, capOp?.current_a);
         const span = 2 * PITCH_PX;
+        const barW = 36;
+        const fillW = Math.round(barW * capViz.fillRatio);
+        const badgeColor = capViz.reversedPolarity
+          ? '#dc2626'
+          : capViz.activity === 'charging'
+            ? '#16a34a'
+            : capViz.activity === 'discharging'
+              ? '#d97706'
+              : '#475569';
         return (
-          <g>
+          <g
+            data-cap-voltage={capViz.voltageV.toFixed(4)}
+            data-cap-activity={capViz.activity}
+            data-cap-reversed={capViz.reversedPolarity ? 'true' : 'false'}
+          >
             <line x1={0} y1={0} x2={6} y2={-10} stroke="#64748b" strokeWidth={2.4} />
             <line x1={span} y1={0} x2={span - 6} y2={-10} stroke="#64748b" strokeWidth={2.4} />
             <circle
               cx={span / 2}
               cy={-16}
               r={16}
-              fill="#1e3a8a"
-              stroke={selected ? '#0284c7' : '#0f172a'}
+              fill={capViz.reversedPolarity ? '#991b1b' : '#1e3a8a'}
+              stroke={selected ? '#0284c7' : capViz.reversedPolarity ? '#ef4444' : '#0f172a'}
               strokeWidth={selected ? 2.4 : 1.4}
             />
             <path
               d={`M ${span / 2 + 7} -29 A 16 16 0 0 1 ${span / 2 + 7} -3 Z`}
               fill="#e2e8f0"
             />
-            <text x={3} y={-8} fill="#dc2626" fontSize="9" fontWeight="800">+</text>
+            <text x={3} y={-8} fill={capViz.reversedPolarity ? '#fde047' : '#dc2626'} fontSize="9" fontWeight="800">
+              {capViz.reversedPolarity ? '-' : '+'}
+            </text>
             <text
               x={span / 2}
-              y={-36}
+              y={-58}
               textAnchor="middle"
               fill="#0f172a"
-              fontSize="9"
+              fontSize="8.5"
               fontWeight="700"
               fontFamily="ui-monospace, monospace"
             >
               {instance.label ?? instance.instanceId} ({formatCapacitanceShort(cap)})
+            </text>
+            {/* Dynamic charge/voltage pill */}
+            <g transform={`translate(${span / 2 - 24}, -53)`}>
+              <rect
+                x={0}
+                y={0}
+                width={48}
+                height={18}
+                rx={4}
+                fill="#0f172a"
+                opacity={0.88}
+                stroke={badgeColor}
+                strokeWidth={0.9}
+              />
+              <rect x={6} y={13} width={barW} height={2.5} rx={1} fill="#334155" />
+              <rect
+                x={6}
+                y={13}
+                width={fillW}
+                height={2.5}
+                rx={1}
+                fill={capViz.reversedPolarity ? '#f87171' : '#38bdf8'}
+              />
+              <text
+                x={24}
+                y={9.5}
+                textAnchor="middle"
+                fill="#f8fafc"
+                fontSize="7.5"
+                fontWeight="700"
+                fontFamily="ui-monospace, monospace"
+              >
+                {capViz.voltageV.toFixed(2)}V {capViz.reversedPolarity ? 'REV' : capViz.activityLabel}
+              </text>
+            </g>
+            <text
+              x={span / 2}
+              y={-1}
+              textAnchor="middle"
+              fill="#334155"
+              fontSize="7"
+              fontWeight="600"
+              fontFamily="ui-monospace, monospace"
+            >
+              Q={formatChargeCompact(capViz.chargeCoulombs)}
             </text>
           </g>
         );

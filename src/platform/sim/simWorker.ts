@@ -1,6 +1,7 @@
 import init, {
   WasmTransientSession,
   engine_info_json,
+  measure_impedance_json,
   solve_dc_json,
   validate_project_envelope_json,
 } from './wasm-pkg/circuit_wasm.js';
@@ -243,6 +244,34 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         postResponse(
           msg.requestId,
           'SOLVE_DC',
+          env.ok,
+          env.data ?? undefined,
+          env.error ?? undefined,
+          env.diagnostics
+        );
+        return;
+      }
+
+      case 'MEASURE_IMPEDANCE': {
+        const cfgPayload = msg.config
+          ? JSON.stringify({
+              testVoltageV: msg.config.testVoltageV ?? 1.0,
+              continuityThresholdOhms: msg.config.continuityThresholdOhms ?? 50.0,
+              circuitEnergized: msg.config.circuitEnergized ?? false,
+            })
+          : '';
+        const env = parseEnvelope(
+          measure_impedance_json(
+            JSON.stringify(msg.graph),
+            JSON.stringify(msg.probePos),
+            JSON.stringify(msg.probeNeg),
+            msg.mode,
+            cfgPayload
+          )
+        );
+        postResponse(
+          msg.requestId,
+          'MEASURE_IMPEDANCE',
           env.ok,
           env.data ?? undefined,
           env.error ?? undefined,

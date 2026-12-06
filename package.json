@@ -12,6 +12,7 @@
     "test:watch": "vitest",
     "test:browser": "node scripts/verify-browser-wasm.mjs",
     "test:e2e": "node scripts/verify-studio-e2e.mjs",
+    "test:m1-5": "node scripts/verify-m1-5-acceptance.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

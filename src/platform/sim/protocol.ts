@@ -184,10 +184,37 @@ export interface StartSessionOptions {
   solverConfig?: SolverConfigInput;
 }
 
+export interface TerminalRefInput {
+  componentId: string;
+  pinId: string;
+}
+
+export interface MultimeterConfigInput {
+  testVoltageV?: number;
+  continuityThresholdOhms?: number;
+  circuitEnergized?: boolean;
+}
+
+export interface ImpedanceMeasurementData {
+  valid: boolean;
+  mode: 'resistance_isolated' | 'continuity_deenergized' | 'voltage' | 'current_series';
+  resistanceOhms: number | null;
+  continuity: boolean | null;
+  isOpenCircuit: boolean;
+  isShortCircuit: boolean;
+  containsNonlinear: boolean;
+  testVoltageV: number;
+  testCurrentA: number | null;
+  rejectionReason: string | null;
+  note: string | null;
+  diagnostics: SolverDiagnostic[];
+}
+
 export type WorkerCommandType =
   | 'INIT'
   | 'VALIDATE_PROJECT'
   | 'SOLVE_DC'
+  | 'MEASURE_IMPEDANCE'
   | 'START'
   | 'PAUSE'
   | 'RESUME'
@@ -206,6 +233,15 @@ export type WorkerRequest =
       type: 'SOLVE_DC';
       graph: CircuitGraphInput;
       solverConfig?: SolverConfigInput;
+    }
+  | {
+      requestId: number;
+      type: 'MEASURE_IMPEDANCE';
+      graph: CircuitGraphInput;
+      probePos: TerminalRefInput;
+      probeNeg: TerminalRefInput;
+      mode: 'resistance_isolated' | 'continuity_deenergized';
+      config?: MultimeterConfigInput;
     }
   | { requestId: number; type: 'START'; options: StartSessionOptions }
   | { requestId: number; type: 'PAUSE' }

@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   CircuitProjectV1,
+  MeasurementMode,
   PlacedComponentV1,
   WireConnectionV1,
 } from '../schema/types';
@@ -32,10 +33,14 @@ import {
 } from '../editor/StudioToolbar';
 import type {
   DcSolutionData,
+  ImpedanceMeasurementData,
+  IntegrationMethod,
   ParameterUpdateInput,
   SolverDiagnostic,
   TransientSampleData,
 } from '../sim/protocol';
+import { WaveformRingBuffer } from '../sim/waveformBuffer';
+import { InstrumentsDock, type InstrumentTab } from '../instruments/InstrumentsDock';
 import {
   WorkerSimulationError,
   getWasmEngineStatus,
@@ -115,6 +120,39 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
   const [solverError, setSolverError] = useState<string | null>(null);
   const [solverDiagnostics, setSolverDiagnostics] = useState<SolverDiagnostic[]>([]);
 
+  // M1.5 Physics Visualization & Virtual Instruments state
+  const [showVoltageOverlay, setShowVoltageOverlay] = useState(false);
+  const [instrumentsOpen, setInstrumentsOpen] = useState(true);
+  const [instrumentTab, setInstrumentTab] = useState<InstrumentTab>('multimeter');
+  const [dockHeightPx, setDockHeightPx] = useState(235);
+  const [mmMode, setMmMode] = useState<MeasurementMode>('voltage');
+  const [probeRed, setProbeRed] = useState<TerminalEndpoint | null>(null);
+  const [probeBlack, setProbeBlack] = useState<TerminalEndpoint | null>(null);
+  const [probePickActive, setProbePickActive] = useState<'red' | 'black' | null>(null);
+  const [selectedCurrentTarget, setSelectedCurrentTarget] = useState<string>('');
+  const [impedanceResult, setImpedanceResult] = useState<ImpedanceMeasurementData | null>(null);
+  const [impedanceLoading, setImpedanceLoading] = useState(false);
+
+  const [ch1Terminal, setCh1Terminal] = useState<string>('');
+  const [ch2Terminal, setCh2Terminal] = useState<string>('');
+  const [waveformRevision, setWaveformRevision] = useState(0);
+  const waveformBufferRef = useRef<WaveformRingBuffer>(new WaveformRingBuffer(2000));
+  const ch1Ref = useRef<string>('');
+  const ch2Ref = useRef<string>('');
+  ch1Ref.current = ch1Terminal;
+  ch2Ref.current = ch2Terminal;
+
+  const pushSamplesToScope = useCallback((samples: TransientSampleData[]) => {
+    if (samples.length === 0) return;
+    const pts = samples.map((s) => ({
+      timeS: s.timeS,
+      ch1V: ch1Ref.current ? (s.terminalVoltages[ch1Ref.current] ?? null) : null,
+      ch2V: ch2Ref.current ? (s.terminalVoltages[ch2Ref.current] ?? null) : null,
+    }));
+    waveformBufferRef.current.pushBatch(pts);
+    setWaveformRevision((n) => n + 1);
+  }, []);
+
   const compileResult = useMemo(
     () => compileProjectToCircuitGraph(project, defaultRegistry),
     [project]
@@ -141,6 +179,9 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
       });
 
     const unsubTelemetry = sharedSimClient.onTelemetry((ev) => {
+      const samples =
+        ev.waveformSamples.length > 0 ? ev.waveformSamples : [ev.latestSample];
+      pushSamplesToScope(samples);
       setTransientSample(ev.latestSample);
       setSolverDiagnostics(ev.diagnostics);
       setSolverError(null);
@@ -204,6 +245,8 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
       return;
     }
     try {
+      waveformBufferRef.current.clear();
+      setWaveformRevision((n) => n + 1);
       const res = await sharedSimClient.start({
         graph: compileResult.graph,
         method: project.simulationSettings.integrationMethod ?? 'trapezoidal',
@@ -213,6 +256,7 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
         tickDelayMs: 25,
         autoRun: true,
       });
+      pushSamplesToScope([res.initialSample]);
       setTransientSample(res.initialSample);
       setDcSolution(null);
       setSolverError(null);
@@ -240,6 +284,8 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
     if (project.simulationSettings.mode === 'transient') {
       await sharedSimClient.stop().catch(() => undefined);
     }
+    waveformBufferRef.current.clear();
+    setWaveformRevision((n) => n + 1);
     setSimStatus('stopped');
     setDcSolution(null);
     setTransientSample(null);
@@ -250,7 +296,9 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
   const handleReset = useCallback(async () => {
     if (project.simulationSettings.mode === 'transient' && simStatus !== 'stopped') {
       try {
+        waveformBufferRef.current.clear();
         const res = await sharedSimClient.reset();
+        pushSamplesToScope([res.initialSample]);
         setTransientSample(res.initialSample);
         setSimStatus('paused');
         setSolverError(null);
@@ -260,7 +308,7 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
       }
     }
     await handleStop();
-  }, [project.simulationSettings.mode, simStatus, handleStop]);
+  }, [project.simulationSettings.mode, simStatus, handleStop, pushSamplesToScope]);
 
   // Apply topology change and reconcile mounts + active simulation
   const commitProjectChange = useCallback(
@@ -421,6 +469,7 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
         return;
       }
       if (e.key === 'Escape') {
+        setProbePickActive(null);
         setWireStart(null);
         setSelectedComponentId(null);
         setSelectedWireId(null);
@@ -477,6 +526,16 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
 
   const handleTerminalClick = useCallback(
     (endpoint: TerminalEndpoint) => {
+      if (probePickActive) {
+        if (probePickActive === 'red') {
+          setProbeRed(endpoint);
+        } else {
+          setProbeBlack(endpoint);
+        }
+        setProbePickActive(null);
+        setImpedanceResult(null);
+        return;
+      }
       if (!wireStart) {
         setToolMode('wire');
         setWireStart(endpoint);
@@ -505,7 +564,187 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
       setSelectedWireId(nextWire.id);
       setSelectedComponentId(null);
     },
-    [wireStart, wireColor, wireKind, commitProjectChange]
+    [wireStart, wireColor, wireKind, probePickActive, commitProjectChange]
+  );
+
+  // Auto-assign sensible default Oscilloscope CH1/CH2 terminals when circuit changes
+  useEffect(() => {
+    const validKeys = new Set<string>();
+    let defaultCapPos = '';
+    let defaultOther = '';
+    for (const c of project.components) {
+      const def = defaultRegistry.get(c.definitionId);
+      if (!def || def.category === 'breadboard' || c.definitionId === 'core.ground') continue;
+      for (const pin of def.footprint.pins) {
+        const k = `${c.instanceId}:${pin.id}`;
+        validKeys.add(k);
+        if (!defaultCapPos && c.definitionId === 'core.capacitor' && pin.id === 'pos') {
+          defaultCapPos = k;
+        }
+        if (!defaultOther && c.definitionId === 'core.resistor' && pin.id === 'a') {
+          defaultOther = k;
+        }
+      }
+    }
+    for (const w of project.connections) {
+      validKeys.add(`${w.from.componentInstanceId}:${w.from.pinId}`);
+      validKeys.add(`${w.to.componentInstanceId}:${w.to.pinId}`);
+    }
+    if (!ch1Terminal || !validKeys.has(ch1Terminal)) {
+      const fallback = defaultCapPos || Array.from(validKeys)[0] || '';
+      setCh1Terminal(fallback);
+    }
+    if (!ch2Terminal || !validKeys.has(ch2Terminal)) {
+      const fallback2 =
+        defaultOther || Array.from(validKeys).find((k) => k !== defaultCapPos) || '';
+      setCh2Terminal(fallback2);
+    }
+  }, [project.components, project.connections, ch1Terminal, ch2Terminal]);
+
+  const handleMeasureImpedance = useCallback(async () => {
+    if (!workerReady || !probeRed || !probeBlack) return;
+    const mode =
+      mmMode === 'continuity_deenergized' ? 'continuity_deenergized' : 'resistance_isolated';
+
+    if (simStatus === 'running') {
+      setImpedanceResult({
+        valid: false,
+        mode,
+        resistanceOhms: null,
+        continuity: null,
+        isOpenCircuit: false,
+        isShortCircuit: false,
+        containsNonlinear: false,
+        testVoltageV: 1.0,
+        testCurrentA: null,
+        rejectionReason:
+          'Cannot measure resistance or continuity while the circuit is energized (simulation running). Pause or Stop simulation first.',
+        note: null,
+        diagnostics: [],
+      });
+      return;
+    }
+
+    const comp = compileProjectToCircuitGraph(project, defaultRegistry);
+    if (!comp.graph) {
+      setImpedanceResult({
+        valid: false,
+        mode,
+        resistanceOhms: null,
+        continuity: null,
+        isOpenCircuit: false,
+        isShortCircuit: false,
+        containsNonlinear: false,
+        testVoltageV: 1.0,
+        testCurrentA: null,
+        rejectionReason: comp.errors.map((e) => e.message).join(' ') || 'Project graph unavailable.',
+        note: null,
+        diagnostics: [],
+      });
+      return;
+    }
+
+    setImpedanceLoading(true);
+    try {
+      const res = await sharedSimClient.measureImpedance(
+        comp.graph,
+        { componentId: probeRed.componentInstanceId, pinId: probeRed.pinId },
+        { componentId: probeBlack.componentInstanceId, pinId: probeBlack.pinId },
+        mode,
+        { testVoltageV: 1.0, continuityThresholdOhms: 50.0, circuitEnergized: false }
+      );
+      setImpedanceResult(res);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const diagnostics = err instanceof WorkerSimulationError ? err.diagnostics : [];
+      setImpedanceResult({
+        valid: false,
+        mode,
+        resistanceOhms: null,
+        continuity: null,
+        isOpenCircuit: false,
+        isShortCircuit: false,
+        containsNonlinear: false,
+        testVoltageV: 1.0,
+        testCurrentA: null,
+        rejectionReason: message,
+        note: null,
+        diagnostics,
+      });
+    } finally {
+      setImpedanceLoading(false);
+    }
+  }, [workerReady, probeRed, probeBlack, mmMode, simStatus, project]);
+
+  const ensureTransientSessionPaused = useCallback(async () => {
+    if (!workerReady) return false;
+    if (project.simulationSettings.mode !== 'transient') {
+      setProject((prev) => ({
+        ...prev,
+        simulationSettings: { ...prev.simulationSettings, mode: 'transient' },
+      }));
+    }
+    if (simStatus === 'running') {
+      await sharedSimClient.pause().catch(() => undefined);
+      setSimStatus('paused');
+      return true;
+    }
+    if (simStatus === 'paused' && sharedSimClient.getActiveEpoch() > 0) {
+      return true;
+    }
+    if (!compileResult.ok || !compileResult.graph) {
+      setSimStatus('error');
+      setSolverError(compileResult.errors.map((e) => e.message).join(' '));
+      return false;
+    }
+    waveformBufferRef.current.clear();
+    const res = await sharedSimClient.start({
+      graph: compileResult.graph,
+      method: project.simulationSettings.integrationMethod ?? 'trapezoidal',
+      dtS: project.simulationSettings.timestepUs / 1e6,
+      autoRun: false,
+    });
+    pushSamplesToScope([res.initialSample]);
+    setTransientSample(res.initialSample);
+    setDcSolution(null);
+    setSolverError(null);
+    setSimStatus('paused');
+    return true;
+  }, [workerReady, project, simStatus, compileResult, pushSamplesToScope]);
+
+  const handleOscilloscopeStep = useCallback(async () => {
+    try {
+      const ok = await ensureTransientSessionPaused();
+      if (!ok) return;
+      const sample = await sharedSimClient.step(project.simulationSettings.timestepUs / 1e6);
+      pushSamplesToScope([sample]);
+      setTransientSample(sample);
+      setSolverError(null);
+    } catch (err) {
+      setSimStatus('error');
+      setSolverError(err instanceof Error ? err.message : String(err));
+    }
+  }, [ensureTransientSessionPaused, project.simulationSettings.timestepUs, pushSamplesToScope]);
+
+  const handleOscilloscopeFixedBatch = useCallback(
+    async (steps: number) => {
+      try {
+        const ok = await ensureTransientSessionPaused();
+        if (!ok) return;
+        const dtS = project.simulationSettings.timestepUs / 1e6;
+        const outcome = await sharedSimClient.runBatch(steps, dtS, Math.min(steps, 500));
+        const samples =
+          outcome.waveformSamples.length > 0 ? outcome.waveformSamples : [outcome.latestSample];
+        pushSamplesToScope(samples);
+        setTransientSample(outcome.latestSample);
+        setSolverDiagnostics(outcome.diagnostics);
+        setSolverError(null);
+      } catch (err) {
+        setSimStatus('error');
+        setSolverError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [ensureTransientSessionPaused, project.simulationSettings.timestepUs, pushSamplesToScope]
   );
 
   const handleUpdateComponentParam = useCallback(
@@ -592,6 +831,11 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
 
   const operatingStates =
     transientSample?.componentStates ?? dcSolution?.componentStates ?? {};
+  const terminalVoltages =
+    transientSample?.terminalVoltages ?? dcSolution?.terminalVoltages ?? null;
+  const wireCurrents =
+    transientSample?.wireCurrents ?? dcSolution?.wireCurrents ?? null;
+  const branchCurrents = dcSolution?.branchCurrents ?? null;
 
   const statusBanner = !workerReady
     ? workerNotice
@@ -696,6 +940,10 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
         }}
         workerReady={workerReady}
         statusBanner={statusBanner}
+        showVoltageOverlay={showVoltageOverlay}
+        onToggleVoltageOverlay={() => setShowVoltageOverlay((v) => !v)}
+        showInstruments={instrumentsOpen}
+        onToggleInstruments={() => setInstrumentsOpen((v) => !v)}
       />
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -718,6 +966,11 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
           selectedComponentId={selectedComponentId}
           selectedWireId={selectedWireId}
           operatingStates={operatingStates}
+          showVoltageOverlay={showVoltageOverlay}
+          terminalVoltages={terminalVoltages}
+          wireCurrents={wireCurrents}
+          probeMarkers={{ red: probeRed, black: probeBlack }}
+          probePickActive={probePickActive}
           onSelectComponent={setSelectedComponentId}
           onSelectWire={setSelectedWireId}
           onDropNewComponent={addComponentAt}
@@ -779,6 +1032,103 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
           }}
         />
       </div>
+
+      <InstrumentsDock
+        open={instrumentsOpen}
+        onToggleOpen={() => setInstrumentsOpen((v) => !v)}
+        activeTab={instrumentTab}
+        onChangeTab={setInstrumentTab}
+        heightPx={dockHeightPx}
+        onChangeHeightPx={setDockHeightPx}
+        project={project}
+        registry={defaultRegistry}
+        simStatus={simStatus}
+        simTimeS={transientSample?.timeS ?? 0}
+        mmMode={mmMode}
+        onChangeMmMode={(m) => {
+          setMmMode(m);
+          setImpedanceResult(null);
+        }}
+        probeRed={probeRed}
+        probeBlack={probeBlack}
+        probePickActive={probePickActive}
+        onStartProbePick={(probe) =>
+          setProbePickActive((curr) => (curr === probe ? null : probe))
+        }
+        onSwapProbes={() => {
+          setProbeRed(probeBlack);
+          setProbeBlack(probeRed);
+          setImpedanceResult(null);
+        }}
+        onClearProbes={() => {
+          setProbeRed(null);
+          setProbeBlack(null);
+          setProbePickActive(null);
+          setImpedanceResult(null);
+        }}
+        selectedCurrentTarget={selectedCurrentTarget}
+        onChangeCurrentTarget={setSelectedCurrentTarget}
+        impedanceResult={impedanceResult}
+        impedanceLoading={impedanceLoading}
+        onMeasureImpedance={() => void handleMeasureImpedance()}
+        onConvertWireToCurrentProbe={(wireId) => {
+          commitProjectChange((prev) => ({
+            ...prev,
+            connections: prev.connections.map((w) =>
+              w.id === wireId ? { ...w, wireKind: 'current_probe', resistanceOhms: undefined } : w
+            ),
+          }));
+        }}
+        terminalVoltages={terminalVoltages}
+        wireCurrents={wireCurrents}
+        branchCurrents={branchCurrents}
+        operatingStates={operatingStates}
+        diagnostics={solverDiagnostics}
+        solverError={solverError}
+        waveformBuffer={waveformBufferRef.current}
+        waveformRevision={waveformRevision}
+        ch1Terminal={ch1Terminal}
+        ch2Terminal={ch2Terminal}
+        onChangeCh1={(k) => setCh1Terminal(k)}
+        onChangeCh2={(k) => setCh2Terminal(k)}
+        dtS={project.simulationSettings.timestepUs / 1e6}
+        onChangeDtS={(nextDtS) => {
+          setProject((prev) => ({
+            ...prev,
+            simulationSettings: {
+              ...prev.simulationSettings,
+              timestepUs: Math.max(1, Math.round(nextDtS * 1e6)),
+            },
+          }));
+        }}
+        method={project.simulationSettings.integrationMethod ?? 'trapezoidal'}
+        onChangeMethod={(nextMethod: IntegrationMethod) => {
+          void handleStop();
+          setProject((prev) => ({
+            ...prev,
+            simulationSettings: {
+              ...prev.simulationSettings,
+              integrationMethod: nextMethod,
+            },
+          }));
+        }}
+        onRunPause={() => {
+          if (simStatus === 'running') {
+            void handlePause();
+          } else if (simStatus === 'paused') {
+            void sharedSimClient.resume().then(() => setSimStatus('running'));
+          } else {
+            setProject((prev) => ({
+              ...prev,
+              simulationSettings: { ...prev.simulationSettings, mode: 'transient' },
+            }));
+            void handleRun();
+          }
+        }}
+        onStep={() => void handleOscilloscopeStep()}
+        onRunFixedBatch={(steps) => void handleOscilloscopeFixedBatch(steps)}
+        onReset={() => void handleReset()}
+      />
     </div>
   );
 };

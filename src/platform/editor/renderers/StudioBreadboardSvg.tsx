@@ -9,6 +9,7 @@ import {
   getEffectiveBreadboardProfile,
   resolveBreadboardGroupId,
 } from '../geometry';
+import { voltageToColor } from '../vizMath';
 
 interface StudioBreadboardSvgProps {
   board: PlacedComponentV1;
@@ -16,6 +17,8 @@ interface StudioBreadboardSvgProps {
   hoveredGroupId: string | null;
   hoveredTerminalKey: string | null;
   wireStartKey: string | null;
+  showVoltageOverlay?: boolean;
+  terminalVoltages?: Record<string, number> | null;
   onSelectBoard: (e: React.MouseEvent) => void;
   onStartDragBoard: (e: React.MouseEvent) => void;
   onHoverHole: (holeId: string | null, groupId: string | null) => void;
@@ -43,6 +46,8 @@ export const StudioBreadboardSvg: React.FC<StudioBreadboardSvgProps> = ({
   hoveredGroupId,
   hoveredTerminalKey,
   wireStartKey,
+  showVoltageOverlay = false,
+  terminalVoltages,
   onSelectBoard,
   onStartDragBoard,
   onHoverHole,
@@ -151,6 +156,52 @@ export const StudioBreadboardSvg: React.FC<StudioBreadboardSvgProps> = ({
                 opacity={0.75}
               />
             ))}
+            {showVoltageOverlay &&
+              ranges.map(([c1, c2], idx) => {
+                let segV: number | undefined;
+                if (terminalVoltages) {
+                  for (let c = c1; c <= c2; c += 1) {
+                    const v = terminalVoltages[`${board.instanceId}:${row}:${c}`];
+                    if (typeof v === 'number' && Number.isFinite(v)) {
+                      segV = v;
+                      break;
+                    }
+                  }
+                }
+                const midX = (((c1 + c2) / 2) + 1) * PITCH_PX;
+                const colColor = voltageToColor(segV);
+                const lbl = typeof segV === 'number' ? `${segV.toFixed(2)}V` : 'UNDEF';
+                return (
+                  <g
+                    key={`rail-v-${row}-${idx}`}
+                    transform={`translate(${midX - 28}, ${lineY - 6})`}
+                    data-rail-voltage-badge={`${board.instanceId}:${row}:${idx}`}
+                  >
+                    <rect
+                      x={0}
+                      y={0}
+                      width={56}
+                      height={12}
+                      rx={3}
+                      fill="#0f172a"
+                      opacity={0.88}
+                      stroke={colColor}
+                      strokeWidth={0.9}
+                    />
+                    <text
+                      x={28}
+                      y={8.5}
+                      textAnchor="middle"
+                      fill={colColor}
+                      fontSize="7"
+                      fontWeight="700"
+                      fontFamily="ui-monospace, monospace"
+                    >
+                      {row} {lbl}
+                    </text>
+                  </g>
+                );
+              })}
           </g>
         );
       })}

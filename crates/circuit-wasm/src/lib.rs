@@ -1,7 +1,8 @@
 use circuit_core::{
-    engine_status, solve_dc, validate_project_envelope, CircuitGraph, Diagnostic,
-    DiagnosticCode, DiagnosticSeverity, IntegrationMethod, ParameterUpdate, SolverConfig,
-    TransientSession, RESPONSE_SCHEMA_VERSION,
+    engine_status, measure_impedance, solve_dc, validate_project_envelope, CircuitGraph,
+    Diagnostic, DiagnosticCode, DiagnosticSeverity, IntegrationMethod, MeasurementMode,
+    MultimeterConfig, ParameterUpdate, SolverConfig, TerminalRef, TransientSession,
+    RESPONSE_SCHEMA_VERSION,
 };
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
@@ -105,6 +106,61 @@ pub fn solve_dc_json(graph_json: &str, config_json: &str) -> String {
             .find(|d| matches!(d.severity, DiagnosticSeverity::Error))
             .map(|d| d.message.clone())
             .unwrap_or_else(|| "DC operating-point solve failed to converge.".to_string());
+        err_envelope(msg, diags)
+    }
+}
+
+/// Measures equivalent isolated resistance or de-energized continuity between two terminals
+/// via simulated MNA test excitation with independent sources isolated.
+#[wasm_bindgen]
+pub fn measure_impedance_json(
+    graph_json: &str,
+    probe_pos_json: &str,
+    probe_neg_json: &str,
+    mode: &str,
+    config_json: &str,
+) -> String {
+    let graph: CircuitGraph = match serde_json::from_str(graph_json) {
+        Ok(g) => g,
+        Err(e) => return err_envelope(format!("Invalid circuit graph JSON: {e}"), Vec::new()),
+    };
+    let probe_pos: TerminalRef = match serde_json::from_str(probe_pos_json) {
+        Ok(t) => t,
+        Err(e) => return err_envelope(format!("Invalid probePos JSON: {e}"), Vec::new()),
+    };
+    let probe_neg: TerminalRef = match serde_json::from_str(probe_neg_json) {
+        Ok(t) => t,
+        Err(e) => return err_envelope(format!("Invalid probeNeg JSON: {e}"), Vec::new()),
+    };
+    let parsed_mode = match mode.trim() {
+        "resistance_isolated" => MeasurementMode::ResistanceIsolated,
+        "continuity_deenergized" => MeasurementMode::ContinuityDeenergized,
+        other => {
+            return err_envelope(
+                format!("Unsupported impedance mode '{other}'; expected 'resistance_isolated' or 'continuity_deenergized'."),
+                Vec::new(),
+            )
+        }
+    };
+    let config: MultimeterConfig = if config_json.trim().is_empty() {
+        MultimeterConfig::default()
+    } else {
+        match serde_json::from_str(config_json) {
+            Ok(c) => c,
+            Err(e) => {
+                return err_envelope(format!("Invalid multimeter config JSON: {e}"), Vec::new())
+            }
+        }
+    };
+
+    let result = measure_impedance(&graph, &probe_pos, &probe_neg, parsed_mode, &config);
+    let diags = result.diagnostics.clone();
+    if result.valid {
+        ok_envelope(result, diags)
+    } else {
+        let msg = result
+            .rejection_reason
+            .unwrap_or_else(|| "Impedance measurement rejected.".to_string());
         err_envelope(msg, diags)
     }
 }
@@ -386,9 +442,30 @@ mod tests {
         let info_str = engine_info_json();
         let info: serde_json::Value = serde_json::from_str(&info_str).unwrap();
         assert_eq!(info["engineName"], "pulse-circuit-core");
-        assert_eq!(info["stage"], "m1.3-wasm-worker");
+        assert_eq!(info["stage"], "m1.5-instruments-viz");
         assert_eq!(info["mnaSolverReady"], true);
         assert_eq!(info["schemaVersion"], 1);
+
+        let mm_ok: serde_json::Value = serde_json::from_str(&measure_impedance_json(
+            RC_GRAPH_JSON,
+            r#"{"componentId":"r1","pinId":"a"}"#,
+            r#"{"componentId":"r1","pinId":"b"}"#,
+            "resistance_isolated",
+            "",
+        ))
+        .unwrap();
+        assert_eq!(mm_ok["ok"], true);
+        assert!((mm_ok["data"]["resistanceOhms"].as_f64().unwrap() - 1000.0).abs() < 1e-4);
+
+        let mm_energized: serde_json::Value = serde_json::from_str(&measure_impedance_json(
+            RC_GRAPH_JSON,
+            r#"{"componentId":"r1","pinId":"a"}"#,
+            r#"{"componentId":"r1","pinId":"b"}"#,
+            "resistance_isolated",
+            r#"{"testVoltageV":1.0,"continuityThresholdOhms":50.0,"circuitEnergized":true}"#,
+        ))
+        .unwrap();
+        assert_eq!(mm_energized["ok"], false);
 
         let val_str = validate_project_envelope_json(
             r#"{"schemaVersion":1,"id":"a","name":"b","components":[],"connections":[],"simulationSettings":{}}"#,

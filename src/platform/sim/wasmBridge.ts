@@ -3,6 +3,8 @@ import type {
   BatchStepOutcome,
   CircuitGraphInput,
   DcSolutionData,
+  ImpedanceMeasurementData,
+  MultimeterConfigInput,
   ParameterUpdateInput,
   ParameterUpdateOutcome,
   SessionSnapshot,
@@ -10,6 +12,7 @@ import type {
   SolverDiagnostic,
   StartSessionOptions,
   TelemetryBatchEvent,
+  TerminalRefInput,
   TransientSampleData,
   WorkerOutboundMessage,
 } from './protocol';
@@ -163,6 +166,23 @@ export class SimulationWorkerClient {
       type: 'SOLVE_DC',
       graph,
       solverConfig,
+    });
+  }
+
+  measureImpedance(
+    graph: CircuitGraphInput,
+    probePos: TerminalRefInput,
+    probeNeg: TerminalRefInput,
+    mode: 'resistance_isolated' | 'continuity_deenergized',
+    config?: MultimeterConfigInput
+  ): Promise<ImpedanceMeasurementData> {
+    return this.send<ImpedanceMeasurementData>({
+      type: 'MEASURE_IMPEDANCE',
+      graph,
+      probePos,
+      probeNeg,
+      mode,
+      config,
     });
   }
 
