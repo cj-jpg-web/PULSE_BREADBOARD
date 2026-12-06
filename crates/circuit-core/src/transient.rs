@@ -3,9 +3,10 @@ use crate::diode::DiodeModelParams;
 use crate::graph::{
     compile_graph, CircuitGraph, CompilationMode, CompiledCircuit, CompiledElement, ComponentKind,
 };
+use crate::inductor::{compute_inductor_companion, InductorState};
 use crate::mna::{
     extract_results, solve_compiled, CapacitorCompanion, ComponentOperatingState,
-    NonlinearSeedState, SolverConfig,
+    NonlinearSeedState, RuntimeFaultState, SolverConfig,
 };
 use crate::mosfet::MosfetModelParams;
 use crate::types::{Diagnostic, DiagnosticCode, DiagnosticSeverity};
@@ -68,6 +69,23 @@ pub enum ParameterUpdate {
     CurrentSource { current_a: f64 },
     CapacitorCapacitance { capacitance_f: f64 },
     CapacitorInitialVoltage { initial_voltage_v: f64 },
+    AcVoltageSource {
+        v_rms: f64,
+        freq_hz: f64,
+        #[serde(default)]
+        phase_deg: f64,
+    },
+    DpstSwitchClosed { closed: bool },
+    FuseBlown { blown: bool },
+    BuckDestroyed { destroyed: bool },
+    DiodeFailedOpen { failed_open: bool },
+    CurrentTransformerConfig {
+        polarity_sign: f64,
+        cancelled: bool,
+        turns_ratio: f64,
+    },
+    TransformerTurnsRatio { turns_ratio: f64 },
+    RepairAllFaults,
     DiodeParams { params: DiodeModelParams },
     BjtParams { params: BjtModelParams },
     MosfetParams { params: MosfetModelParams },
@@ -121,10 +139,13 @@ pub struct TransientSession {
     time_s: f64,
     capacitor_states: BTreeMap<String, CapacitorState>,
     capacitor_signatures: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>,
+    inductor_states: BTreeMap<String, InductorState>,
+    fault_state: RuntimeFaultState,
     nonlinear_seeds: NonlinearSeedState,
     initial_sample: Option<TransientSample>,
     last_sample: Option<TransientSample>,
     init_diagnostics: Vec<Diagnostic>,
+    runtime_diagnostics: Vec<Diagnostic>,
     valid: bool,
 }
 
@@ -156,6 +177,8 @@ fn solve_clamped_operating_point(
     graph: &CircuitGraph,
     compiled_step: &CompiledCircuit,
     clamped_voltages: &BTreeMap<String, f64>,
+    clamped_currents: &BTreeMap<String, f64>,
+    fault_state: &RuntimeFaultState,
     seeds: Option<&NonlinearSeedState>,
     time_s: f64,
     solver: &SolverConfig,
@@ -163,6 +186,7 @@ fn solve_clamped_operating_point(
     (
         TransientSample,
         BTreeMap<String, CapacitorState>,
+        BTreeMap<String, InductorState>,
         NonlinearSeedState,
         Vec<Diagnostic>,
     ),
@@ -190,19 +214,57 @@ fn solve_clamped_operating_point(
             if let Some(&v_override) = clamped_voltages.get(&comp.id) {
                 *initial_voltage_v = v_override;
             }
+        } else if let ComponentKind::Inductor {
+            inductance_h,
+            initial_current_a,
+            ..
+        } = &mut comp.kind
+        {
+            if *inductance_h <= 0.0 || !inductance_h.is_finite() {
+                return Err(vec![Diagnostic {
+                    code: DiagnosticCode::SingularMatrix,
+                    severity: DiagnosticSeverity::Error,
+                    message: format!(
+                        "Inductor '{}' has invalid inductance {} H.",
+                        comp.id, inductance_h
+                    ),
+                    component_id: Some(comp.id.clone()),
+                    node_id: None,
+                }]);
+            }
+            if let Some(&i_override) = clamped_currents.get(&comp.id) {
+                *initial_current_a = i_override;
+            }
         }
     }
 
     let compiled_init = compile_graph(&clamp_graph, CompilationMode::TransientInitClamp);
     let empty_caps = BTreeMap::new();
-    let init_step = solve_compiled(&compiled_init, &empty_caps, seeds, solver);
+    let empty_inds = BTreeMap::new();
+    let init_step = solve_compiled(
+        &compiled_init,
+        time_s,
+        &empty_caps,
+        &empty_inds,
+        fault_state,
+        seeds,
+        solver,
+    );
 
     if !init_step.converged {
         return Err(init_step.diagnostics);
     }
 
-    let mut extracted = extract_results(&compiled_init, &init_step, &empty_caps);
+    let mut extracted = extract_results(
+        &compiled_init,
+        &init_step,
+        time_s,
+        &empty_caps,
+        &empty_inds,
+        fault_state,
+    );
     let mut capacitor_states = BTreeMap::new();
+    let mut inductor_states = BTreeMap::new();
     let mut capacitor_voltages = BTreeMap::new();
 
     for el in &compiled_step.elements {
@@ -215,19 +277,7 @@ fn solve_clamped_operating_point(
             let v_c = clamped_voltages
                 .get(component_id)
                 .copied()
-                .unwrap_or_else(|| {
-                    for comp in &clamp_graph.components {
-                        if comp.id == *component_id {
-                            if let ComponentKind::Capacitor {
-                                initial_voltage_v, ..
-                            } = comp.kind
-                            {
-                                return initial_voltage_v;
-                            }
-                        }
-                    }
-                    0.0
-                });
+                .unwrap_or(0.0);
             let i_c = -extracted
                 .branch_currents
                 .get(component_id)
@@ -250,6 +300,47 @@ fn solve_clamped_operating_point(
                     energy_j: 0.5 * capacitance_f * v_c * v_c,
                 },
             );
+        } else if let CompiledElement::Inductor {
+            component_id,
+            a,
+            b,
+            inductance_h,
+            ..
+        } = el
+        {
+            let i_l = clamped_currents
+                .get(component_id)
+                .copied()
+                .unwrap_or(0.0);
+            let va = compiled_init
+                .terminal_nodes
+                .get(&format!("{component_id}:a"))
+                .and_then(|n| init_step.node_voltages.get(n))
+                .copied()
+                .unwrap_or_else(|| init_step.node_voltages.get(a).copied().unwrap_or(0.0));
+            let vb = compiled_init
+                .terminal_nodes
+                .get(&format!("{component_id}:b"))
+                .and_then(|n| init_step.node_voltages.get(n))
+                .copied()
+                .unwrap_or_else(|| init_step.node_voltages.get(b).copied().unwrap_or(0.0));
+            let v_l = va - vb;
+            inductor_states.insert(
+                component_id.clone(),
+                InductorState {
+                    current_a: i_l,
+                    voltage_v: v_l,
+                },
+            );
+            extracted.branch_currents.insert(component_id.clone(), i_l);
+            extracted.component_states.insert(
+                component_id.clone(),
+                ComponentOperatingState::Inductor {
+                    voltage_v: v_l,
+                    current_a: i_l,
+                    energy_j: 0.5 * inductance_h * i_l * i_l,
+                },
+            );
         }
     }
 
@@ -268,13 +359,35 @@ fn solve_clamped_operating_point(
     Ok((
         sample,
         capacitor_states,
+        inductor_states,
         NonlinearSeedState {
             diodes: init_step.diode_junction_voltages,
             bjts: init_step.bjt_junction_voltages,
             mosfets: init_step.mosfet_states,
+            bucks: init_step.buck_states,
         },
         init_step.diagnostics,
     ))
+}
+
+fn build_initial_fault_state(graph: &CircuitGraph) -> RuntimeFaultState {
+    let mut fs = RuntimeFaultState::default();
+    for comp in &graph.components {
+        match &comp.kind {
+            ComponentKind::Fuse { blown, .. } => {
+                fs.fuse_blown.insert(comp.id.clone(), *blown);
+                fs.fuse_i2t.insert(comp.id.clone(), 0.0);
+            }
+            ComponentKind::Diode { params } => {
+                fs.diode_failed.insert(comp.id.clone(), params.failed_open);
+            }
+            ComponentKind::BuckRegulator { destroyed, .. } => {
+                fs.buck_destroyed.insert(comp.id.clone(), *destroyed);
+            }
+            _ => {}
+        }
+    }
+    fs
 }
 
 impl TransientSession {
@@ -282,6 +395,7 @@ impl TransientSession {
         let compiled_step = compile_graph(graph, CompilationMode::TransientStep);
 
         let mut initial_clamps = BTreeMap::new();
+        let mut initial_ind_clamps = BTreeMap::new();
         let mut capacitor_signatures = BTreeMap::new();
         for comp in &graph.components {
             if let ComponentKind::Capacitor {
@@ -291,18 +405,26 @@ impl TransientSession {
                 initial_clamps.insert(comp.id.clone(), initial_voltage_v);
                 capacitor_signatures
                     .insert(comp.id.clone(), capacitor_terminal_signature(graph, &comp.id));
+            } else if let ComponentKind::Inductor {
+                initial_current_a, ..
+            } = comp.kind
+            {
+                initial_ind_clamps.insert(comp.id.clone(), initial_current_a);
             }
         }
+        let fault_state = build_initial_fault_state(graph);
 
         match solve_clamped_operating_point(
             graph,
             &compiled_step,
             &initial_clamps,
+            &initial_ind_clamps,
+            &fault_state,
             None,
             0.0,
             &solver,
         ) {
-            Ok((sample, capacitor_states, nonlinear_seeds, diagnostics)) => Self {
+            Ok((sample, capacitor_states, inductor_states, nonlinear_seeds, diagnostics)) => Self {
                 graph: graph.clone(),
                 compiled_step,
                 method,
@@ -310,10 +432,13 @@ impl TransientSession {
                 time_s: 0.0,
                 capacitor_states,
                 capacitor_signatures,
+                inductor_states,
+                fault_state,
                 nonlinear_seeds,
                 initial_sample: Some(sample.clone()),
                 last_sample: Some(sample),
                 init_diagnostics: diagnostics,
+                runtime_diagnostics: Vec::new(),
                 valid: true,
             },
             Err(diagnostics) => Self {
@@ -324,13 +449,22 @@ impl TransientSession {
                 time_s: 0.0,
                 capacitor_states: BTreeMap::new(),
                 capacitor_signatures,
+                inductor_states: BTreeMap::new(),
+                fault_state,
                 nonlinear_seeds: NonlinearSeedState::default(),
                 initial_sample: None,
                 last_sample: None,
                 init_diagnostics: diagnostics,
+                runtime_diagnostics: Vec::new(),
                 valid: false,
             },
         }
+    }
+
+    fn combined_diagnostics(&self) -> Vec<Diagnostic> {
+        let mut out = self.init_diagnostics.clone();
+        out.extend(self.runtime_diagnostics.iter().cloned());
+        out
     }
 
     pub fn initial_sample(&self) -> Option<&TransientSample> {
@@ -388,6 +522,21 @@ impl TransientSession {
     ) -> Result<ParameterUpdateOutcome, Vec<Diagnostic>> {
         if !self.valid {
             return Err(self.init_diagnostics.clone());
+        }
+
+        if matches!(update, ParameterUpdate::RepairAllFaults) {
+            let mut next_graph = self.graph.clone();
+            for comp in &mut next_graph.components {
+                match &mut comp.kind {
+                    ComponentKind::Fuse { blown, .. } => *blown = false,
+                    ComponentKind::Diode { params } => params.failed_open = false,
+                    ComponentKind::BuckRegulator { destroyed, .. } => *destroyed = false,
+                    _ => {}
+                }
+            }
+            self.fault_state = build_initial_fault_state(&next_graph);
+            self.runtime_diagnostics.clear();
+            return self.reconcile_internal(next_graph, None, false);
         }
 
         let mut next_graph = self.graph.clone();
@@ -589,6 +738,95 @@ impl TransientSession {
                 }
                 *params = next_params;
             }
+            (
+                ComponentKind::AcVoltageSource {
+                    v_rms,
+                    freq_hz,
+                    phase_deg,
+                    ..
+                },
+                ParameterUpdate::AcVoltageSource {
+                    v_rms: next_vrms,
+                    freq_hz: next_freq,
+                    phase_deg: next_phase,
+                },
+            ) => {
+                if !next_vrms.is_finite() || !next_freq.is_finite() || !next_phase.is_finite() {
+                    return Err(vec![Diagnostic {
+                        code: DiagnosticCode::SingularMatrix,
+                        severity: DiagnosticSeverity::Error,
+                        message: format!("Invalid AC parameters for '{component_id}'."),
+                        component_id: Some(component_id.to_string()),
+                        node_id: None,
+                    }]);
+                }
+                *v_rms = next_vrms;
+                *freq_hz = next_freq;
+                *phase_deg = next_phase;
+            }
+            (
+                ComponentKind::DpstSwitch { closed, .. },
+                ParameterUpdate::DpstSwitchClosed { closed: next_closed },
+            ) => {
+                *closed = next_closed;
+            }
+            (
+                ComponentKind::Fuse { blown, .. },
+                ParameterUpdate::FuseBlown { blown: next_blown },
+            ) => {
+                *blown = next_blown;
+                self.fault_state.fuse_blown.insert(component_id.to_string(), next_blown);
+                if !next_blown {
+                    self.fault_state.fuse_i2t.insert(component_id.to_string(), 0.0);
+                }
+            }
+            (
+                ComponentKind::BuckRegulator { destroyed, .. },
+                ParameterUpdate::BuckDestroyed {
+                    destroyed: next_destroyed,
+                },
+            ) => {
+                *destroyed = next_destroyed;
+                self.fault_state
+                    .buck_destroyed
+                    .insert(component_id.to_string(), next_destroyed);
+            }
+            (
+                ComponentKind::Diode { params },
+                ParameterUpdate::DiodeFailedOpen {
+                    failed_open: next_failed,
+                },
+            ) => {
+                params.failed_open = next_failed;
+                self.fault_state
+                    .diode_failed
+                    .insert(component_id.to_string(), next_failed);
+            }
+            (
+                ComponentKind::CurrentTransformer {
+                    polarity_sign,
+                    cancelled,
+                    turns_ratio,
+                    ..
+                },
+                ParameterUpdate::CurrentTransformerConfig {
+                    polarity_sign: next_pol,
+                    cancelled: next_canc,
+                    turns_ratio: next_ratio,
+                },
+            ) => {
+                *polarity_sign = if next_pol < 0.0 { -1.0 } else { 1.0 };
+                *cancelled = next_canc;
+                *turns_ratio = next_ratio.max(1.0);
+            }
+            (
+                ComponentKind::Transformer { turns_ratio, .. },
+                ParameterUpdate::TransformerTurnsRatio {
+                    turns_ratio: next_ratio,
+                },
+            ) => {
+                *turns_ratio = next_ratio;
+            }
             _ => {
                 return Err(vec![Diagnostic {
                     code: DiagnosticCode::DisconnectedComponent,
@@ -718,19 +956,74 @@ impl TransientSession {
             }
         }
 
-        let (sample, new_cap_states, new_seeds, diagnostics) = solve_clamped_operating_point(
-            &next_graph,
-            &next_compiled_step,
-            &cap_clamps,
-            Some(&retained_seeds),
-            self.time_s,
-            &self.solver,
-        )?;
+        let mut ind_clamps = BTreeMap::new();
+        for comp in &next_graph.components {
+            if let ComponentKind::Inductor {
+                initial_current_a, ..
+            } = comp.kind
+            {
+                if let Some(&prev_i) = self
+                    .inductor_states
+                    .get(&comp.id)
+                    .map(|s| &s.current_a)
+                    .filter(|_| !topology_changed)
+                {
+                    ind_clamps.insert(comp.id.clone(), prev_i);
+                } else {
+                    ind_clamps.insert(comp.id.clone(), initial_current_a);
+                }
+            }
+        }
+
+        let mut next_fault_state = build_initial_fault_state(&next_graph);
+        for (id, blown) in &self.fault_state.fuse_blown {
+            if let Some(entry) = next_fault_state.fuse_blown.get_mut(id) {
+                if *blown && !*entry {
+                    // Only keep latched blow if caller didn't explicitly un-blow via update
+                    if let Some(comp) = next_graph.components.iter().find(|c| &c.id == id) {
+                        if let ComponentKind::Fuse { blown: graph_blown, .. } = comp.kind {
+                            *entry = *blown || graph_blown;
+                        }
+                    }
+                }
+            }
+        }
+        for (id, acc) in &self.fault_state.fuse_i2t {
+            if next_fault_state.fuse_i2t.contains_key(id)
+                && *next_fault_state.fuse_blown.get(id).unwrap_or(&false)
+            {
+                next_fault_state.fuse_i2t.insert(id.clone(), *acc);
+            }
+        }
+        for (id, failed) in &self.fault_state.diode_failed {
+            if let Some(entry) = next_fault_state.diode_failed.get_mut(id) {
+                *entry = *entry || *failed;
+            }
+        }
+        for (id, dest) in &self.fault_state.buck_destroyed {
+            if let Some(entry) = next_fault_state.buck_destroyed.get_mut(id) {
+                *entry = *entry || *dest;
+            }
+        }
+
+        let (sample, new_cap_states, new_ind_states, new_seeds, diagnostics) =
+            solve_clamped_operating_point(
+                &next_graph,
+                &next_compiled_step,
+                &cap_clamps,
+                &ind_clamps,
+                &next_fault_state,
+                Some(&retained_seeds),
+                self.time_s,
+                &self.solver,
+            )?;
 
         self.graph = next_graph;
         self.compiled_step = next_compiled_step;
         self.capacitor_states = new_cap_states;
         self.capacitor_signatures = next_sigs;
+        self.inductor_states = new_ind_states;
+        self.fault_state = next_fault_state;
         self.nonlinear_seeds = new_seeds;
         self.last_sample = Some(sample.clone());
         self.init_diagnostics = diagnostics.clone();
@@ -744,14 +1037,14 @@ impl TransientSession {
                 topology_changed,
                 notes,
             },
-            diagnostics,
+            diagnostics: self.combined_diagnostics(),
         })
     }
 
     /// Advances the circuit state by `dt_s` seconds and returns the new sample.
     pub fn step(&mut self, dt_s: f64) -> Result<TransientSample, Vec<Diagnostic>> {
         if !self.valid {
-            return Err(self.init_diagnostics.clone());
+            return Err(self.combined_diagnostics());
         }
         if !dt_s.is_finite() || dt_s <= 0.0 {
             return Err(vec![Diagnostic {
@@ -765,7 +1058,9 @@ impl TransientSession {
             }]);
         }
 
+        let next_time_s = self.time_s + dt_s;
         let mut companions = BTreeMap::new();
+        let mut ind_companions = BTreeMap::new();
         for el in &self.compiled_step.elements {
             if let CompiledElement::Capacitor {
                 component_id,
@@ -798,12 +1093,33 @@ impl TransientSession {
                     }
                 };
                 companions.insert(component_id.clone(), comp);
+            } else if let CompiledElement::Inductor {
+                component_id,
+                inductance_h,
+                ..
+            } = el
+            {
+                let prev = self
+                    .inductor_states
+                    .get(component_id)
+                    .copied()
+                    .unwrap_or(InductorState {
+                        current_a: 0.0,
+                        voltage_v: 0.0,
+                    });
+                ind_companions.insert(
+                    component_id.clone(),
+                    compute_inductor_companion(*inductance_h, dt_s, self.method, prev),
+                );
             }
         }
 
         let step_out = solve_compiled(
             &self.compiled_step,
+            next_time_s,
             &companions,
+            &ind_companions,
+            &self.fault_state,
             Some(&self.nonlinear_seeds),
             &self.solver,
         );
@@ -813,30 +1129,182 @@ impl TransientSession {
             return Err(step_out.diagnostics);
         }
 
-        let extracted = extract_results(&self.compiled_step, &step_out, &companions);
+        let mut extracted = extract_results(
+            &self.compiled_step,
+            &step_out,
+            next_time_s,
+            &companions,
+            &ind_companions,
+            &self.fault_state,
+        );
 
         let v = |n: usize| -> f64 { step_out.node_voltages.get(&n).copied().unwrap_or(0.0) };
         let mut capacitor_voltages = BTreeMap::new();
 
         for el in &self.compiled_step.elements {
-            if let CompiledElement::Capacitor {
-                component_id,
-                pos,
-                neg,
-                ..
-            } = el
-            {
-                let v_now = v(*pos) - v(*neg);
-                let comp = companions[component_id];
-                let i_now = comp.g_eq * v_now - comp.i_eq;
-                self.capacitor_states.insert(
-                    component_id.clone(),
-                    CapacitorState {
-                        voltage_v: v_now,
-                        current_a: i_now,
-                    },
-                );
-                capacitor_voltages.insert(component_id.clone(), v_now);
+            match el {
+                CompiledElement::Capacitor {
+                    component_id,
+                    pos,
+                    neg,
+                    ..
+                } => {
+                    let v_now = v(*pos) - v(*neg);
+                    let comp = companions[component_id];
+                    let i_now = comp.g_eq * v_now - comp.i_eq;
+                    self.capacitor_states.insert(
+                        component_id.clone(),
+                        CapacitorState {
+                            voltage_v: v_now,
+                            current_a: i_now,
+                        },
+                    );
+                    capacitor_voltages.insert(component_id.clone(), v_now);
+                }
+                CompiledElement::Inductor {
+                    component_id,
+                    int_node,
+                    b,
+                    ..
+                } => {
+                    let v_now = v(*int_node) - v(*b);
+                    let comp = ind_companions[component_id];
+                    let i_now = comp.g_eq * v_now + comp.i_eq;
+                    self.inductor_states.insert(
+                        component_id.clone(),
+                        InductorState {
+                            current_a: i_now,
+                            voltage_v: v_now,
+                        },
+                    );
+                }
+                CompiledElement::Fuse {
+                    component_id,
+                    i2t_melt_a2s,
+                    ..
+                } => {
+                    let already_blown = self
+                        .fault_state
+                        .fuse_blown
+                        .get(component_id)
+                        .copied()
+                        .unwrap_or(false);
+                    if !already_blown {
+                        let i_f = extracted
+                            .branch_currents
+                            .get(component_id)
+                            .copied()
+                            .unwrap_or(0.0);
+                        let acc = self
+                            .fault_state
+                            .fuse_i2t
+                            .get(component_id)
+                            .copied()
+                            .unwrap_or(0.0)
+                            + i_f * i_f * dt_s;
+                        self.fault_state.fuse_i2t.insert(component_id.clone(), acc);
+                        let now_blown = acc >= *i2t_melt_a2s;
+                        if now_blown {
+                            self.fault_state.fuse_blown.insert(component_id.clone(), true);
+                            self.runtime_diagnostics.push(Diagnostic {
+                                code: DiagnosticCode::OpenBranch,
+                                severity: DiagnosticSeverity::Warning,
+                                message: format!(
+                                    "Fuse '{}' melted open (I2t={:.3} A2s >= {:.3} A2s).",
+                                    component_id, acc, i2t_melt_a2s
+                                ),
+                                component_id: Some(component_id.clone()),
+                                node_id: None,
+                            });
+                        }
+                        extracted.component_states.insert(
+                            component_id.clone(),
+                            ComponentOperatingState::Fuse {
+                                current_a: i_f,
+                                i2t_accumulated_a2s: acc,
+                                i2t_melt_a2s: *i2t_melt_a2s,
+                                blown: now_blown,
+                            },
+                        );
+                    }
+                }
+                CompiledElement::Diode {
+                    component_id,
+                    params,
+                    ..
+                } => {
+                    if let Some(limit) = params.max_surge_current_a {
+                        let already_failed = self
+                            .fault_state
+                            .diode_failed
+                            .get(component_id)
+                            .copied()
+                            .unwrap_or(false);
+                        let i_d = extracted
+                            .branch_currents
+                            .get(component_id)
+                            .copied()
+                            .unwrap_or(0.0);
+                        if !already_failed && i_d > limit {
+                            self.fault_state.diode_failed.insert(component_id.clone(), true);
+                            self.runtime_diagnostics.push(Diagnostic {
+                                code: DiagnosticCode::OpenBranch,
+                                severity: DiagnosticSeverity::Warning,
+                                message: format!(
+                                    "Diode '{}' failed open: surge {:.2} A exceeded I_FSM {:.2} A.",
+                                    component_id, i_d, limit
+                                ),
+                                component_id: Some(component_id.clone()),
+                                node_id: None,
+                            });
+                            if let Some(ComponentOperatingState::Diode { failed_open, .. }) =
+                                extracted.component_states.get_mut(component_id)
+                            {
+                                *failed_open = true;
+                            }
+                        }
+                    }
+                }
+                CompiledElement::BuckRegulator {
+                    component_id,
+                    vin,
+                    gnd,
+                    v_in_max_v,
+                    ..
+                } => {
+                    let already_destroyed = self
+                        .fault_state
+                        .buck_destroyed
+                        .get(component_id)
+                        .copied()
+                        .unwrap_or(false);
+                    let v_in = v(*vin) - v(*gnd);
+                    if !already_destroyed && v_in > *v_in_max_v {
+                        self.fault_state
+                            .buck_destroyed
+                            .insert(component_id.clone(), true);
+                        self.runtime_diagnostics.push(Diagnostic {
+                            code: DiagnosticCode::OpenBranch,
+                            severity: DiagnosticSeverity::Warning,
+                            message: format!(
+                                "Regulator '{}' destroyed: V_in={:.2} V exceeded abs max {:.1} V.",
+                                component_id, v_in, v_in_max_v
+                            ),
+                            component_id: Some(component_id.clone()),
+                            node_id: None,
+                        });
+                        if let Some(ComponentOperatingState::BuckRegulator {
+                            destroyed,
+                            regulating,
+                            ..
+                        }) = extracted.component_states.get_mut(component_id)
+                        {
+                            *destroyed = true;
+                            *regulating = false;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -844,8 +1312,9 @@ impl TransientSession {
             diodes: step_out.diode_junction_voltages,
             bjts: step_out.bjt_junction_voltages,
             mosfets: step_out.mosfet_states,
+            bucks: step_out.buck_states,
         };
-        self.time_s += dt_s;
+        self.time_s = next_time_s;
 
         let sample = TransientSample {
             time_s: self.time_s,
@@ -872,18 +1341,18 @@ impl TransientSession {
         max_waveform_samples: usize,
     ) -> Result<BatchStepOutcome, Vec<Diagnostic>> {
         if !self.valid {
-            return Err(self.init_diagnostics.clone());
+            return Err(self.combined_diagnostics());
         }
         if steps == 0 {
             let latest = self
                 .last_sample
                 .clone()
-                .ok_or_else(|| self.init_diagnostics.clone())?;
+                .ok_or_else(|| self.combined_diagnostics())?;
             return Ok(BatchStepOutcome {
                 steps_executed: 0,
                 latest_sample: latest.clone(),
                 waveform_samples: vec![latest],
-                diagnostics: self.init_diagnostics.clone(),
+                diagnostics: self.combined_diagnostics(),
             });
         }
 
@@ -910,7 +1379,7 @@ impl TransientSession {
             steps_executed: steps,
             latest_sample: final_sample,
             waveform_samples,
-            diagnostics: self.init_diagnostics.clone(),
+            diagnostics: self.combined_diagnostics(),
         })
     }
 }

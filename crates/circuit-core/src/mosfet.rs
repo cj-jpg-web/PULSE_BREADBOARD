@@ -40,6 +40,8 @@ fn default_body_diode() -> DiodeModelParams {
         ibv_a: 1e-3,
         nbv: 1.0,
         bidirectional: false,
+        max_surge_current_a: None,
+        failed_open: false,
     }
 }
 

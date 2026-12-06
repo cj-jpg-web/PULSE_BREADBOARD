@@ -114,6 +114,43 @@ pub struct Wire {
     pub kind: WireKind,
 }
 
+fn default_r_cold_ohms() -> f64 {
+    0.05
+}
+fn default_r_on_ohms() -> f64 {
+    0.01
+}
+fn default_r_pri_ohms() -> f64 {
+    20.0
+}
+fn default_r_sec_ohms() -> f64 {
+    2.5
+}
+fn default_r_mag_ohms() -> f64 {
+    12000.0
+}
+fn default_iso_bleed_ohms() -> f64 {
+    1.0e7
+}
+fn default_ct_pri_ohms() -> f64 {
+    0.005
+}
+fn default_ct_sec_ohms() -> f64 {
+    40.0
+}
+fn default_ct_open_ohms() -> f64 {
+    1.0e5
+}
+fn default_one() -> f64 {
+    1.0
+}
+fn default_buck_rout_ohms() -> f64 {
+    0.05
+}
+fn default_buck_iq_a() -> f64 {
+    0.001
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ComponentKind {
@@ -137,6 +174,16 @@ pub enum ComponentKind {
         voltage_v: f64,
         internal_resistance_ohms: Option<f64>,
     },
+    AcVoltageSource {
+        v_rms: f64,
+        freq_hz: f64,
+        #[serde(default)]
+        phase_deg: f64,
+        #[serde(default)]
+        dc_offset_v: f64,
+        #[serde(default)]
+        internal_resistance_ohms: Option<f64>,
+    },
     CurrentSource {
         /// Current flowing out of `pos` (injected from `neg` to `pos`) in Amperes.
         current_a: f64,
@@ -145,13 +192,71 @@ pub enum ComponentKind {
         capacitance_f: f64,
         initial_voltage_v: f64,
     },
+    Inductor {
+        inductance_h: f64,
+        #[serde(default)]
+        series_resistance_ohms: f64,
+        #[serde(default)]
+        initial_current_a: f64,
+    },
+    Fuse {
+        rating_a: f64,
+        i2t_melt_a2s: f64,
+        #[serde(default = "default_r_cold_ohms")]
+        r_cold_ohms: f64,
+        #[serde(default)]
+        blown: bool,
+    },
     SpstSwitch {
         closed: bool,
+        r_on_ohms: f64,
+    },
+    DpstSwitch {
+        closed: bool,
+        #[serde(default = "default_r_on_ohms")]
         r_on_ohms: f64,
     },
     PushButton {
         pressed: bool,
         r_on_ohms: f64,
+    },
+    Transformer {
+        turns_ratio: f64,
+        #[serde(default = "default_r_pri_ohms")]
+        r_pri_ohms: f64,
+        #[serde(default = "default_r_sec_ohms")]
+        r_sec_ohms: f64,
+        #[serde(default = "default_r_mag_ohms")]
+        r_mag_ohms: f64,
+        #[serde(default = "default_iso_bleed_ohms")]
+        isolation_bleed_ohms: f64,
+    },
+    CurrentTransformer {
+        turns_ratio: f64,
+        #[serde(default = "default_ct_pri_ohms")]
+        r_pri_ohms: f64,
+        #[serde(default = "default_ct_sec_ohms")]
+        r_sec_ohms: f64,
+        #[serde(default = "default_ct_open_ohms")]
+        r_clamp_open_ohms: f64,
+        #[serde(default = "default_one")]
+        polarity_sign: f64,
+        #[serde(default)]
+        cancelled: bool,
+        #[serde(default = "default_iso_bleed_ohms")]
+        isolation_bleed_ohms: f64,
+    },
+    BuckRegulator {
+        v_out_v: f64,
+        v_in_min_v: f64,
+        v_in_max_v: f64,
+        efficiency: f64,
+        #[serde(default = "default_buck_rout_ohms")]
+        r_out_ohms: f64,
+        #[serde(default = "default_buck_iq_a")]
+        quiescent_a: f64,
+        #[serde(default)]
+        destroyed: bool,
     },
     Diode {
         params: DiodeModelParams,
@@ -195,10 +300,17 @@ impl Component {
             | ComponentKind::Resistor { .. }
             | ComponentKind::Potentiometer { .. }
             | ComponentKind::VoltageSource { .. }
+            | ComponentKind::AcVoltageSource { .. }
             | ComponentKind::CurrentSource { .. }
             | ComponentKind::Capacitor { .. }
+            | ComponentKind::Inductor { .. }
             | ComponentKind::SpstSwitch { .. }
+            | ComponentKind::DpstSwitch { .. }
+            | ComponentKind::Transformer { .. }
+            | ComponentKind::CurrentTransformer { .. }
             | ComponentKind::PushButton { .. } => ModelFidelity::Ideal,
+            ComponentKind::Fuse { .. }
+            | ComponentKind::BuckRegulator { .. } => ModelFidelity::SimplifiedBehavioral,
             ComponentKind::Diode { .. }
             | ComponentKind::Led { .. }
             | ComponentKind::ZenerDiode { .. }
@@ -213,10 +325,17 @@ impl Component {
             ComponentKind::Ground => vec!["gnd"],
             ComponentKind::Breadboard { .. } => Vec::new(),
             ComponentKind::Resistor { .. }
+            | ComponentKind::Inductor { .. }
+            | ComponentKind::Fuse { .. }
             | ComponentKind::SpstSwitch { .. }
             | ComponentKind::PushButton { .. } => vec!["a", "b"],
+            ComponentKind::DpstSwitch { .. } => vec!["a1", "b1", "a2", "b2"],
+            ComponentKind::Transformer { .. }
+            | ComponentKind::CurrentTransformer { .. } => vec!["p1", "p2", "s1", "s2"],
+            ComponentKind::BuckRegulator { .. } => vec!["vin", "gnd", "vout"],
             ComponentKind::Potentiometer { .. } => vec!["a", "wiper", "b"],
             ComponentKind::VoltageSource { .. }
+            | ComponentKind::AcVoltageSource { .. }
             | ComponentKind::CurrentSource { .. }
             | ComponentKind::Capacitor { .. } => vec!["pos", "neg"],
             ComponentKind::Diode { .. }
@@ -377,6 +496,18 @@ pub enum CompiledElement {
         internal_resistance_ohms: f64,
         vsrc_idx: usize,
     },
+    AcVoltageSource {
+        component_id: String,
+        pos: usize,
+        neg: usize,
+        internal_node: Option<usize>,
+        v_rms: f64,
+        freq_hz: f64,
+        phase_deg: f64,
+        dc_offset_v: f64,
+        internal_resistance_ohms: Option<f64>,
+        vsrc_idx: usize,
+    },
     CurrentSource {
         component_id: String,
         pos: usize,
@@ -390,6 +521,24 @@ pub enum CompiledElement {
         capacitance_f: f64,
         initial_voltage_v: f64,
     },
+    Inductor {
+        component_id: String,
+        a: usize,
+        b: usize,
+        int_node: usize,
+        inductance_h: f64,
+        series_resistance_ohms: f64,
+        initial_current_a: f64,
+    },
+    Fuse {
+        component_id: String,
+        a: usize,
+        b: usize,
+        rating_a: f64,
+        i2t_melt_a2s: f64,
+        r_cold_ohms: f64,
+        blown: bool,
+    },
     Switch {
         component_id: String,
         a: usize,
@@ -397,6 +546,57 @@ pub enum CompiledElement {
         closed: bool,
         r_on_ohms: f64,
         is_push_button: bool,
+    },
+    DpstSwitch {
+        component_id: String,
+        a1: usize,
+        b1: usize,
+        a2: usize,
+        b2: usize,
+        closed: bool,
+        r_on_ohms: f64,
+    },
+    Transformer {
+        component_id: String,
+        p1: usize,
+        p2: usize,
+        s1: usize,
+        s2: usize,
+        turns_ratio: f64,
+        r_pri_ohms: f64,
+        r_sec_ohms: f64,
+        r_mag_ohms: f64,
+        isolation_bleed_ohms: f64,
+        vsrc_idx: usize,
+    },
+    CurrentTransformer {
+        component_id: String,
+        p1: usize,
+        p2: usize,
+        s1: usize,
+        s2: usize,
+        sec_int: usize,
+        turns_ratio: f64,
+        r_pri_ohms: f64,
+        r_sec_ohms: f64,
+        r_clamp_open_ohms: f64,
+        polarity_sign: f64,
+        cancelled: bool,
+        isolation_bleed_ohms: f64,
+    },
+    BuckRegulator {
+        component_id: String,
+        vin: usize,
+        gnd: usize,
+        vout: usize,
+        v_out_v: f64,
+        v_in_min_v: f64,
+        v_in_max_v: f64,
+        efficiency: f64,
+        r_out_ohms: f64,
+        quiescent_a: f64,
+        destroyed: bool,
+        vsrc_idx: usize,
     },
     Diode {
         component_id: String,
@@ -737,6 +937,90 @@ pub fn compile_graph(graph: &CircuitGraph, mode: CompilationMode) -> CompiledCir
                     });
                 }
             }
+            ComponentKind::AcVoltageSource {
+                v_rms,
+                freq_hz,
+                phase_deg,
+                dc_offset_v,
+                internal_resistance_ohms,
+            } => {
+                let pos = terminal_nodes[&format!("{}:pos", comp.id)];
+                let neg = terminal_nodes[&format!("{}:neg", comp.id)];
+                let vsrc_idx = num_vsrc;
+                num_vsrc += 1;
+                if let Some(r_int) = internal_resistance_ohms {
+                    let internal_node = next_node;
+                    next_node += 1;
+                    record_active_edge(&mut used_nodes, &mut active_adj, neg, internal_node);
+                    record_active_edge(&mut used_nodes, &mut active_adj, internal_node, pos);
+                    ideal_voltage_edges.push((
+                        internal_node,
+                        neg,
+                        *v_rms + *dc_offset_v,
+                        comp.id.clone(),
+                    ));
+                    elements.push(CompiledElement::AcVoltageSource {
+                        component_id: comp.id.clone(),
+                        pos,
+                        neg,
+                        internal_node: Some(internal_node),
+                        v_rms: *v_rms,
+                        freq_hz: *freq_hz,
+                        phase_deg: *phase_deg,
+                        dc_offset_v: *dc_offset_v,
+                        internal_resistance_ohms: Some(r_int.max(1e-9)),
+                        vsrc_idx,
+                    });
+                } else {
+                    if pos == neg {
+                        if v_rms.abs() > 1e-12 || dc_offset_v.abs() > 1e-12 {
+                            has_fatal_errors = true;
+                            diagnostics.push(Diagnostic {
+                                code: DiagnosticCode::DirectShortCircuit,
+                                severity: DiagnosticSeverity::Error,
+                                message: format!(
+                                    "Direct short circuit across AC voltage source '{}' ({} Vrms).",
+                                    comp.id, v_rms
+                                ),
+                                component_id: Some(comp.id.clone()),
+                                node_id: Some(pos),
+                            });
+                        } else {
+                            has_fatal_errors = true;
+                            diagnostics.push(Diagnostic {
+                                code: DiagnosticCode::InconsistentVoltageConstraint,
+                                severity: DiagnosticSeverity::Error,
+                                message: format!(
+                                    "Shorted 0V AC voltage source '{}' creates an underdetermined loop.",
+                                    comp.id
+                                ),
+                                component_id: Some(comp.id.clone()),
+                                node_id: Some(pos),
+                            });
+                        }
+                    } else {
+                        ideal_voltage_edges.push((
+                            pos,
+                            neg,
+                            *v_rms + *dc_offset_v,
+                            comp.id.clone(),
+                        ));
+                    }
+                    record_active_edge(&mut used_nodes, &mut active_adj, pos, neg);
+                    elements.push(CompiledElement::AcVoltageSource {
+                        component_id: comp.id.clone(),
+                        pos,
+                        neg,
+                        internal_node: None,
+                        v_rms: *v_rms,
+                        freq_hz: *freq_hz,
+                        phase_deg: *phase_deg,
+                        dc_offset_v: *dc_offset_v,
+                        internal_resistance_ohms: None,
+                        vsrc_idx,
+                    });
+                }
+            }
             ComponentKind::CurrentSource { current_a } => {
                 let pos = terminal_nodes[&format!("{}:pos", comp.id)];
                 let neg = terminal_nodes[&format!("{}:neg", comp.id)];
@@ -805,6 +1089,223 @@ pub fn compile_graph(graph: &CircuitGraph, mode: CompilationMode) -> CompiledCir
                         });
                     }
                 }
+            }
+            ComponentKind::Inductor {
+                inductance_h,
+                series_resistance_ohms,
+                initial_current_a,
+            } => {
+                if *inductance_h <= 0.0 || !inductance_h.is_finite() {
+                    has_fatal_errors = true;
+                    diagnostics.push(Diagnostic {
+                        code: DiagnosticCode::SingularMatrix,
+                        severity: DiagnosticSeverity::Error,
+                        message: format!(
+                            "Inductor '{}' has invalid inductance {} H.",
+                            comp.id, inductance_h
+                        ),
+                        component_id: Some(comp.id.clone()),
+                        node_id: None,
+                    });
+                }
+                let a = terminal_nodes[&format!("{}:a", comp.id)];
+                let b = terminal_nodes[&format!("{}:b", comp.id)];
+                match mode {
+                    CompilationMode::Dc => {
+                        record_active_edge(&mut used_nodes, &mut active_adj, a, b);
+                        elements.push(CompiledElement::Resistor {
+                            component_id: comp.id.clone(),
+                            a,
+                            b,
+                            resistance_ohms: series_resistance_ohms.max(1e-3),
+                        });
+                    }
+                    CompilationMode::TransientInitClamp => {
+                        // Stamp optional series resistor + open/initial-current source + 1G conditioning
+                        let l_pos = if *series_resistance_ohms > 0.0 {
+                            let n = next_node;
+                            next_node += 1;
+                            record_active_edge(&mut used_nodes, &mut active_adj, a, n);
+                            elements.push(CompiledElement::Resistor {
+                                component_id: format!("{}::__rs", comp.id),
+                                a,
+                                b: n,
+                                resistance_ohms: *series_resistance_ohms,
+                            });
+                            n
+                        } else {
+                            a
+                        };
+                        record_active_edge(&mut used_nodes, &mut active_adj, l_pos, b);
+                        elements.push(CompiledElement::Resistor {
+                            component_id: format!("{}::__l_init_bleed", comp.id),
+                            a: l_pos,
+                            b,
+                            resistance_ohms: 1.0e9,
+                        });
+                        if initial_current_a.abs() > 0.0 {
+                            elements.push(CompiledElement::CurrentSource {
+                                component_id: comp.id.clone(),
+                                pos: b,
+                                neg: l_pos,
+                                current_a: *initial_current_a,
+                            });
+                        }
+                    }
+                    CompilationMode::TransientStep => {
+                        let int_node = if *series_resistance_ohms > 0.0 {
+                            let n = next_node;
+                            next_node += 1;
+                            record_active_edge(&mut used_nodes, &mut active_adj, a, n);
+                            n
+                        } else {
+                            a
+                        };
+                        record_active_edge(&mut used_nodes, &mut active_adj, int_node, b);
+                        elements.push(CompiledElement::Inductor {
+                            component_id: comp.id.clone(),
+                            a,
+                            b,
+                            int_node,
+                            inductance_h: *inductance_h,
+                            series_resistance_ohms: *series_resistance_ohms,
+                            initial_current_a: *initial_current_a,
+                        });
+                    }
+                }
+            }
+            ComponentKind::Fuse {
+                rating_a,
+                i2t_melt_a2s,
+                r_cold_ohms,
+                blown,
+            } => {
+                let a = terminal_nodes[&format!("{}:a", comp.id)];
+                let b = terminal_nodes[&format!("{}:b", comp.id)];
+                record_active_edge(&mut used_nodes, &mut active_adj, a, b);
+                elements.push(CompiledElement::Fuse {
+                    component_id: comp.id.clone(),
+                    a,
+                    b,
+                    rating_a: rating_a.max(1e-3),
+                    i2t_melt_a2s: i2t_melt_a2s.max(0.0),
+                    r_cold_ohms: r_cold_ohms.max(1e-3),
+                    blown: *blown,
+                });
+            }
+            ComponentKind::DpstSwitch { closed, r_on_ohms } => {
+                let a1 = terminal_nodes[&format!("{}:a1", comp.id)];
+                let b1 = terminal_nodes[&format!("{}:b1", comp.id)];
+                let a2 = terminal_nodes[&format!("{}:a2", comp.id)];
+                let b2 = terminal_nodes[&format!("{}:b2", comp.id)];
+                record_active_edge(&mut used_nodes, &mut active_adj, a1, b1);
+                record_active_edge(&mut used_nodes, &mut active_adj, a2, b2);
+                elements.push(CompiledElement::DpstSwitch {
+                    component_id: comp.id.clone(),
+                    a1,
+                    b1,
+                    a2,
+                    b2,
+                    closed: *closed,
+                    r_on_ohms: r_on_ohms.max(1e-6),
+                });
+            }
+            ComponentKind::Transformer {
+                turns_ratio,
+                r_pri_ohms,
+                r_sec_ohms,
+                r_mag_ohms,
+                isolation_bleed_ohms,
+            } => {
+                let p1 = terminal_nodes[&format!("{}:p1", comp.id)];
+                let p2 = terminal_nodes[&format!("{}:p2", comp.id)];
+                let s1 = terminal_nodes[&format!("{}:s1", comp.id)];
+                let s2 = terminal_nodes[&format!("{}:s2", comp.id)];
+                let vsrc_idx = num_vsrc;
+                num_vsrc += 1;
+                record_active_edge(&mut used_nodes, &mut active_adj, p1, p2);
+                record_active_edge(&mut used_nodes, &mut active_adj, s1, s2);
+                record_active_edge(&mut used_nodes, &mut active_adj, p2, 0);
+                record_active_edge(&mut used_nodes, &mut active_adj, s2, 0);
+                elements.push(CompiledElement::Transformer {
+                    component_id: comp.id.clone(),
+                    p1,
+                    p2,
+                    s1,
+                    s2,
+                    turns_ratio: *turns_ratio,
+                    r_pri_ohms: r_pri_ohms.max(0.0),
+                    r_sec_ohms: r_sec_ohms.max(1e-4),
+                    r_mag_ohms: r_mag_ohms.max(1.0),
+                    isolation_bleed_ohms: isolation_bleed_ohms.max(1.0),
+                    vsrc_idx,
+                });
+            }
+            ComponentKind::CurrentTransformer {
+                turns_ratio,
+                r_pri_ohms,
+                r_sec_ohms,
+                r_clamp_open_ohms,
+                polarity_sign,
+                cancelled,
+                isolation_bleed_ohms,
+            } => {
+                let p1 = terminal_nodes[&format!("{}:p1", comp.id)];
+                let p2 = terminal_nodes[&format!("{}:p2", comp.id)];
+                let s1 = terminal_nodes[&format!("{}:s1", comp.id)];
+                let s2 = terminal_nodes[&format!("{}:s2", comp.id)];
+                let sec_int = next_node;
+                next_node += 1;
+                record_active_edge(&mut used_nodes, &mut active_adj, p1, p2);
+                record_active_edge(&mut used_nodes, &mut active_adj, s1, sec_int);
+                record_active_edge(&mut used_nodes, &mut active_adj, sec_int, s2);
+                record_active_edge(&mut used_nodes, &mut active_adj, s2, 0);
+                elements.push(CompiledElement::CurrentTransformer {
+                    component_id: comp.id.clone(),
+                    p1,
+                    p2,
+                    s1,
+                    s2,
+                    sec_int,
+                    turns_ratio: turns_ratio.max(1.0),
+                    r_pri_ohms: r_pri_ohms.max(1e-5),
+                    r_sec_ohms: r_sec_ohms.max(1e-3),
+                    r_clamp_open_ohms: r_clamp_open_ohms.max(10.0),
+                    polarity_sign: if *polarity_sign < 0.0 { -1.0 } else { 1.0 },
+                    cancelled: *cancelled,
+                    isolation_bleed_ohms: isolation_bleed_ohms.max(1.0),
+                });
+            }
+            ComponentKind::BuckRegulator {
+                v_out_v,
+                v_in_min_v,
+                v_in_max_v,
+                efficiency,
+                r_out_ohms,
+                quiescent_a,
+                destroyed,
+            } => {
+                let vin = terminal_nodes[&format!("{}:vin", comp.id)];
+                let gnd = terminal_nodes[&format!("{}:gnd", comp.id)];
+                let vout = terminal_nodes[&format!("{}:vout", comp.id)];
+                let vsrc_idx = num_vsrc;
+                num_vsrc += 1;
+                record_active_edge(&mut used_nodes, &mut active_adj, vin, gnd);
+                record_active_edge(&mut used_nodes, &mut active_adj, vout, gnd);
+                elements.push(CompiledElement::BuckRegulator {
+                    component_id: comp.id.clone(),
+                    vin,
+                    gnd,
+                    vout,
+                    v_out_v: *v_out_v,
+                    v_in_min_v: *v_in_min_v,
+                    v_in_max_v: *v_in_max_v,
+                    efficiency: efficiency.clamp(0.1, 0.99),
+                    r_out_ohms: r_out_ohms.max(1e-3),
+                    quiescent_a: quiescent_a.max(0.0),
+                    destroyed: *destroyed,
+                    vsrc_idx,
+                });
             }
             ComponentKind::SpstSwitch { closed, r_on_ohms } => {
                 let a = terminal_nodes[&format!("{}:a", comp.id)];

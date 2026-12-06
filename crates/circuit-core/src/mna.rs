@@ -8,6 +8,7 @@ use crate::graph::{
     compile_graph, CircuitGraph, CompilationMode, CompiledCircuit, CompiledElement,
     DiodeDeviceKind,
 };
+use crate::inductor::InductorCompanion;
 use crate::mosfet::{
     evaluate_mosfet_channel, limit_mosfet_vgs, MosfetOperatingRegion, MosfetPolarity,
 };
@@ -15,6 +16,7 @@ use crate::linalg::{max_residual, solve_linear_system};
 use crate::types::{Diagnostic, DiagnosticCode, DiagnosticSeverity};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::f64::consts::{PI, SQRT_2};
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,7 +30,7 @@ pub struct SolverConfig {
 impl Default for SolverConfig {
     fn default() -> Self {
         Self {
-            max_newton_iterations: 100,
+            max_newton_iterations: 200,
             abs_tol: 1e-9,
             rel_tol: 1e-6,
             residual_tol: 1e-9,
@@ -61,6 +63,8 @@ pub enum ComponentOperatingState {
         conducting: bool,
         region: DiodeOperatingRegion,
         power_w: f64,
+        #[serde(default)]
+        failed_open: bool,
     },
     Led {
         voltage_v: f64,
@@ -91,6 +95,22 @@ pub enum ComponentOperatingState {
         closed: bool,
         current_a: f64,
     },
+    DpstSwitch {
+        closed: bool,
+        pole1_current_a: f64,
+        pole2_current_a: f64,
+    },
+    Fuse {
+        current_a: f64,
+        i2t_accumulated_a2s: f64,
+        i2t_melt_a2s: f64,
+        blown: bool,
+    },
+    Inductor {
+        voltage_v: f64,
+        current_a: f64,
+        energy_j: f64,
+    },
     PushButton {
         pressed: bool,
         current_a: f64,
@@ -100,9 +120,40 @@ pub enum ComponentOperatingState {
         delivered_current_a: f64,
         power_w: f64,
     },
+    AcSource {
+        instant_voltage_v: f64,
+        v_rms: f64,
+        freq_hz: f64,
+        delivered_current_a: f64,
+        power_w: f64,
+    },
     CurrentSource {
         current_a: f64,
         voltage_drop_v: f64,
+    },
+    Transformer {
+        v_pri_v: f64,
+        v_sec_v: f64,
+        i_pri_a: f64,
+        i_sec_a: f64,
+        turns_ratio: f64,
+    },
+    CurrentTransformer {
+        i_pri_a: f64,
+        i_sec_a: f64,
+        v_sec_v: f64,
+        turns_ratio: f64,
+        cancelled: bool,
+        open_secondary_hazard: bool,
+    },
+    BuckRegulator {
+        v_in_v: f64,
+        v_out_v: f64,
+        i_in_a: f64,
+        i_out_a: f64,
+        regulating: bool,
+        uvlo: bool,
+        destroyed: bool,
     },
     Bjt {
         polarity: BjtPolarity,
@@ -161,10 +212,19 @@ pub(crate) struct CapacitorCompanion {
 }
 
 #[derive(Debug, Clone, Default)]
+pub(crate) struct RuntimeFaultState {
+    pub fuse_blown: BTreeMap<String, bool>,
+    pub fuse_i2t: BTreeMap<String, f64>,
+    pub diode_failed: BTreeMap<String, bool>,
+    pub buck_destroyed: BTreeMap<String, bool>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub(crate) struct NonlinearSeedState {
     pub diodes: BTreeMap<String, f64>,
     pub bjts: BTreeMap<String, (f64, f64)>,
     pub mosfets: BTreeMap<String, [f64; 5]>,
+    pub bucks: BTreeMap<String, (f64, f64, f64)>,
 }
 
 pub(crate) struct MnaStepOutput {
@@ -176,7 +236,141 @@ pub(crate) struct MnaStepOutput {
     pub diode_junction_voltages: BTreeMap<String, f64>,
     pub bjt_junction_voltages: BTreeMap<String, (f64, f64)>,
     pub mosfet_states: BTreeMap<String, [f64; 5]>,
+    pub buck_states: BTreeMap<String, (f64, f64, f64)>,
     pub diagnostics: Vec<Diagnostic>,
+}
+
+#[inline]
+pub(crate) fn ac_source_instant_voltage(
+    v_rms: f64,
+    freq_hz: f64,
+    phase_deg: f64,
+    dc_offset_v: f64,
+    sim_time_s: f64,
+) -> f64 {
+    let angle = 2.0 * PI * freq_hz * sim_time_s + phase_deg.to_radians();
+    dc_offset_v + v_rms * SQRT_2 * angle.sin()
+}
+
+fn eval_buck_branch_i_in(
+    v_in: f64,
+    v_out: f64,
+    i_out_deliv: f64,
+    v_out_v: f64,
+    v_in_min_v: f64,
+    efficiency: f64,
+    r_out_ohms: f64,
+    quiescent_a: f64,
+    destroyed: bool,
+) -> (f64, f64, f64, bool, bool) {
+    if destroyed {
+        return (1e-8 * v_in, 1.0e4, 0.0, false, false);
+    }
+    let k = ((v_in - v_in_min_v) / 0.25).clamp(-40.0, 40.0);
+    let s = 1.0 / (1.0 + (-k).exp());
+    let ds = s * (1.0 - s) / 0.25;
+    let r_eff = s * r_out_ohms + (1.0 - s) * 1.0e4;
+    let v_target = s * v_out_v;
+    let p_cap = (v_out_v.abs() * 3.5).max(10.0);
+    let p_raw = (v_out.max(0.0) * i_out_deliv.max(0.0)).max(0.0);
+    let p_out = p_cap * (p_raw / p_cap).tanh();
+    let v_in_denom = v_in.max(v_in_min_v.max(0.5));
+    let i_in = 1e-8 * v_in + s * (quiescent_a + p_out / (efficiency * v_in_denom));
+    let df_out_dvin = ds * ((r_out_ohms - 1.0e4) * i_out_deliv - v_out_v);
+    (i_in, r_eff, v_target, s > 0.5, v_in < v_in_min_v && df_out_dvin.is_finite())
+}
+
+fn stamp_buck_regulator(
+    a: &mut [Vec<f64>],
+    b: &mut [f64],
+    num_non_gnd: usize,
+    vin: usize,
+    vout: usize,
+    gnd: usize,
+    vsrc_idx: usize,
+    state: (f64, f64, f64),
+    v_out_v: f64,
+    v_in_min_v: f64,
+    efficiency: f64,
+    r_out_ohms: f64,
+    quiescent_a: f64,
+    destroyed: bool,
+) {
+    let (v_in, v_out, i_out_deliv) = state;
+    let (i_in, r_eff, v_target, _, _) = eval_buck_branch_i_in(
+        v_in,
+        v_out,
+        i_out_deliv,
+        v_out_v,
+        v_in_min_v,
+        efficiency,
+        r_out_ohms,
+        quiescent_a,
+        destroyed,
+    );
+
+    let eps = 1e-5;
+    let (i_in_p, _, _, _, _) = eval_buck_branch_i_in(
+        v_in + eps,
+        v_out,
+        i_out_deliv,
+        v_out_v,
+        v_in_min_v,
+        efficiency,
+        r_out_ohms,
+        quiescent_a,
+        destroyed,
+    );
+    let (i_in_m, _, _, _, _) = eval_buck_branch_i_in(
+        v_in - eps,
+        v_out,
+        i_out_deliv,
+        v_out_v,
+        v_in_min_v,
+        efficiency,
+        r_out_ohms,
+        quiescent_a,
+        destroyed,
+    );
+    let g_chord = if v_in > 0.5 && i_in > 0.0 {
+        i_in / v_in
+    } else {
+        1e-8
+    };
+    let g_in = ((i_in_p - i_in_m) / (2.0 * eps)).max(g_chord).clamp(1e-8, 25.0);
+    let i_in_eq = i_in - g_in * v_in;
+
+    // Input port conductance + equivalent current source between vin and gnd
+    stamp_conductance(a, vin, gnd, g_in);
+    stamp_current_source(b, vin, gnd, i_in_eq);
+
+    // Output port branch variable x_k = i_out_deliv (delivered out of vout into circuit)
+    let k = num_non_gnd + vsrc_idx;
+    if vout > 0 {
+        a[vout - 1][k] -= 1.0;
+        a[k][vout - 1] += 1.0;
+    }
+    if gnd > 0 {
+        a[gnd - 1][k] += 1.0;
+        a[k][gnd - 1] -= 1.0;
+    }
+    a[k][k] += r_eff;
+
+    // Linearize v_target - r_eff * i_out with respect to v_in for synchronized UVLO
+    let df_dvin = if destroyed {
+        0.0
+    } else {
+        let s = 1.0 / (1.0 + (-((v_in - v_in_min_v) / 0.25).clamp(-40.0, 40.0)).exp());
+        let ds = s * (1.0 - s) / 0.25;
+        ds * ((r_out_ohms - 1.0e4) * i_out_deliv - v_out_v)
+    };
+    if vin > 0 {
+        a[k][vin - 1] += df_dvin;
+    }
+    if gnd > 0 {
+        a[k][gnd - 1] -= df_dvin;
+    }
+    b[k] = v_target + df_dvin * v_in;
 }
 
 /// Stamps an arbitrary K-terminal linearized element `i_k = sum_l J[k][l]*V_l + ieq[k]`
@@ -255,7 +449,10 @@ pub(crate) fn stamp_voltage_source(
 
 pub(crate) fn solve_compiled(
     compiled: &CompiledCircuit,
+    sim_time_s: f64,
     cap_companions: &BTreeMap<String, CapacitorCompanion>,
+    ind_companions: &BTreeMap<String, InductorCompanion>,
+    fault_state: &RuntimeFaultState,
     seeds: Option<&NonlinearSeedState>,
     config: &SolverConfig,
 ) -> MnaStepOutput {
@@ -271,6 +468,7 @@ pub(crate) fn solve_compiled(
             diode_junction_voltages: BTreeMap::new(),
             bjt_junction_voltages: BTreeMap::new(),
             mosfet_states: BTreeMap::new(),
+            buck_states: BTreeMap::new(),
             diagnostics,
         };
     }
@@ -289,6 +487,7 @@ pub(crate) fn solve_compiled(
             diode_junction_voltages: BTreeMap::new(),
             bjt_junction_voltages: BTreeMap::new(),
             mosfet_states: BTreeMap::new(),
+            buck_states: BTreeMap::new(),
             diagnostics,
         };
     }
@@ -296,6 +495,8 @@ pub(crate) fn solve_compiled(
     let mut diode_vj: BTreeMap<String, f64> = BTreeMap::new();
     let mut bjt_vj: BTreeMap<String, (f64, f64)> = BTreeMap::new();
     let mut mosfet_st: BTreeMap<String, [f64; 5]> = BTreeMap::new();
+    let mut buck_st: BTreeMap<String, (f64, f64, f64)> = BTreeMap::new();
+    let mut buck_prev_dv: BTreeMap<String, f64> = BTreeMap::new();
     let mut has_nonlinear = false;
 
     for el in &compiled.elements {
@@ -320,6 +521,13 @@ pub(crate) fn solve_compiled(
                     .and_then(|s| s.mosfets.get(component_id).copied())
                     .unwrap_or([0.0; 5]);
                 mosfet_st.insert(component_id.clone(), init_arr);
+            }
+            CompiledElement::BuckRegulator { component_id, .. } => {
+                has_nonlinear = true;
+                let init_tri = seeds
+                    .and_then(|s| s.bucks.get(component_id).copied())
+                    .unwrap_or((0.0, 0.0, 0.0));
+                buck_st.insert(component_id.clone(), init_tri);
             }
             _ => {}
         }
@@ -392,6 +600,49 @@ pub(crate) fn solve_compiled(
                     );
                     stamp_conductance(&mut a, *internal_node, *pos, 1.0 / internal_resistance_ohms);
                 }
+                CompiledElement::AcVoltageSource {
+                    pos,
+                    neg,
+                    internal_node,
+                    v_rms,
+                    freq_hz,
+                    phase_deg,
+                    dc_offset_v,
+                    internal_resistance_ohms,
+                    vsrc_idx,
+                    ..
+                } => {
+                    let v_inst = ac_source_instant_voltage(
+                        *v_rms,
+                        *freq_hz,
+                        *phase_deg,
+                        *dc_offset_v,
+                        sim_time_s,
+                    );
+                    if let (Some(int_node), Some(r_int)) = (internal_node, internal_resistance_ohms)
+                    {
+                        stamp_voltage_source(
+                            &mut a,
+                            &mut b,
+                            num_non_gnd,
+                            *int_node,
+                            *neg,
+                            v_inst,
+                            *vsrc_idx,
+                        );
+                        stamp_conductance(&mut a, *int_node, *pos, 1.0 / r_int);
+                    } else {
+                        stamp_voltage_source(
+                            &mut a,
+                            &mut b,
+                            num_non_gnd,
+                            *pos,
+                            *neg,
+                            v_inst,
+                            *vsrc_idx,
+                        );
+                    }
+                }
                 CompiledElement::CurrentSource {
                     pos,
                     neg,
@@ -412,6 +663,42 @@ pub(crate) fn solve_compiled(
                         stamp_current_source(&mut b, *neg, *pos, comp.i_eq);
                     }
                 }
+                CompiledElement::Inductor {
+                    component_id,
+                    a: na,
+                    b: nb,
+                    int_node,
+                    series_resistance_ohms,
+                    ..
+                } => {
+                    if *series_resistance_ohms > 0.0 {
+                        stamp_conductance(&mut a, *na, *int_node, 1.0 / *series_resistance_ohms);
+                    }
+                    if let Some(comp) = ind_companions.get(component_id) {
+                        stamp_conductance(&mut a, *int_node, *nb, comp.g_eq);
+                        stamp_current_source(&mut b, *int_node, *nb, comp.i_eq);
+                    }
+                }
+                CompiledElement::Fuse {
+                    component_id,
+                    a: na,
+                    b: nb,
+                    r_cold_ohms,
+                    blown,
+                    ..
+                } => {
+                    let is_blown = fault_state
+                        .fuse_blown
+                        .get(component_id)
+                        .copied()
+                        .unwrap_or(*blown);
+                    let g = if is_blown {
+                        1e-9
+                    } else {
+                        1.0 / r_cold_ohms.max(1e-3)
+                    };
+                    stamp_conductance(&mut a, *na, *nb, g);
+                }
                 CompiledElement::Switch {
                     a: na,
                     b: nb,
@@ -423,6 +710,127 @@ pub(crate) fn solve_compiled(
                         stamp_conductance(&mut a, *na, *nb, 1.0 / r_on_ohms);
                     }
                 }
+                CompiledElement::DpstSwitch {
+                    a1,
+                    b1,
+                    a2,
+                    b2,
+                    closed,
+                    r_on_ohms,
+                    ..
+                } => {
+                    let g = if *closed { 1.0 / r_on_ohms } else { 1e-11 };
+                    stamp_conductance(&mut a, *a1, *b1, g);
+                    stamp_conductance(&mut a, *a2, *b2, g);
+                }
+                CompiledElement::Transformer {
+                    p1,
+                    p2,
+                    s1,
+                    s2,
+                    turns_ratio,
+                    r_pri_ohms,
+                    r_sec_ohms,
+                    r_mag_ohms,
+                    isolation_bleed_ohms,
+                    vsrc_idx,
+                    ..
+                } => {
+                    let k = num_non_gnd + *vsrc_idx;
+                    let n = *turns_ratio;
+                    stamp_conductance(&mut a, *p1, *p2, 1.0 / r_mag_ohms.max(1.0));
+                    stamp_conductance(&mut a, *s2, 0, 1.0 / isolation_bleed_ohms.max(1.0));
+                    stamp_conductance(&mut a, *p2, 0, 1.0 / isolation_bleed_ohms.max(1.0));
+                    if *s1 > 0 {
+                        a[*s1 - 1][k] -= 1.0;
+                        a[k][*s1 - 1] += 1.0;
+                    }
+                    if *s2 > 0 {
+                        a[*s2 - 1][k] += 1.0;
+                        a[k][*s2 - 1] -= 1.0;
+                    }
+                    if *p1 > 0 {
+                        a[*p1 - 1][k] += n;
+                        a[k][*p1 - 1] -= n;
+                    }
+                    if *p2 > 0 {
+                        a[*p2 - 1][k] -= n;
+                        a[k][*p2 - 1] += n;
+                    }
+                    a[k][k] += r_sec_ohms + n * n * r_pri_ohms;
+                }
+                CompiledElement::CurrentTransformer {
+                    p1,
+                    p2,
+                    s1,
+                    s2,
+                    sec_int,
+                    turns_ratio,
+                    r_pri_ohms,
+                    r_sec_ohms,
+                    r_clamp_open_ohms,
+                    polarity_sign,
+                    cancelled,
+                    isolation_bleed_ohms,
+                    ..
+                } => {
+                    stamp_conductance(&mut a, *p1, *p2, 1.0 / r_pri_ohms);
+                    stamp_conductance(&mut a, *sec_int, *s1, 1.0 / r_sec_ohms);
+                    stamp_conductance(&mut a, *sec_int, *s2, 1.0 / r_clamp_open_ohms);
+                    stamp_conductance(&mut a, *s2, 0, 1.0 / isolation_bleed_ohms.max(1.0));
+                    if !*cancelled {
+                        let gm = (*polarity_sign) / (turns_ratio * r_pri_ohms);
+                        if *s2 > 0 && *p1 > 0 {
+                            a[*s2 - 1][*p1 - 1] += gm;
+                        }
+                        if *s2 > 0 && *p2 > 0 {
+                            a[*s2 - 1][*p2 - 1] -= gm;
+                        }
+                        if *sec_int > 0 && *p1 > 0 {
+                            a[*sec_int - 1][*p1 - 1] -= gm;
+                        }
+                        if *sec_int > 0 && *p2 > 0 {
+                            a[*sec_int - 1][*p2 - 1] += gm;
+                        }
+                    }
+                }
+                CompiledElement::BuckRegulator {
+                    component_id,
+                    vin,
+                    gnd,
+                    vout,
+                    v_out_v,
+                    v_in_min_v,
+                    efficiency,
+                    r_out_ohms,
+                    quiescent_a,
+                    destroyed,
+                    vsrc_idx,
+                    ..
+                } => {
+                    let is_destroyed = fault_state
+                        .buck_destroyed
+                        .get(component_id)
+                        .copied()
+                        .unwrap_or(*destroyed);
+                    let st = buck_st[component_id];
+                    stamp_buck_regulator(
+                        &mut a,
+                        &mut b,
+                        num_non_gnd,
+                        *vin,
+                        *vout,
+                        *gnd,
+                        *vsrc_idx,
+                        st,
+                        *v_out_v,
+                        *v_in_min_v,
+                        *efficiency,
+                        *r_out_ohms,
+                        *quiescent_a,
+                        is_destroyed,
+                    );
+                }
                 CompiledElement::Diode {
                     component_id,
                     anode,
@@ -431,13 +839,21 @@ pub(crate) fn solve_compiled(
                     params,
                     ..
                 } => {
+                    let mut eff_params = *params;
+                    if fault_state
+                        .diode_failed
+                        .get(component_id)
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        eff_params.failed_open = true;
+                    }
                     let vj = diode_vj[component_id];
-                    let eval = evaluate_junction(params, vj);
-                    let j_pos = if params.rs_ohms > 0.0 {
-                        stamp_conductance(&mut a, *anode, *internal_node, 1.0 / params.rs_ohms);
+                    let eval = evaluate_junction(&eff_params, vj);
+                    let j_pos = if eff_params.rs_ohms > 0.0 {
+                        stamp_conductance(&mut a, *anode, *internal_node, 1.0 / eff_params.rs_ohms);
                         *internal_node
                     } else {
-                        // Tie unused internal node cleanly to anode when Rs == 0
                         stamp_conductance(&mut a, *anode, *internal_node, 1.0);
                         *anode
                     };
@@ -570,6 +986,7 @@ pub(crate) fn solve_compiled(
                     diode_junction_voltages: diode_vj,
                     bjt_junction_voltages: bjt_vj,
                     mosfet_states: mosfet_st,
+                    buck_states: buck_st,
                     diagnostics,
                 };
             }
@@ -615,14 +1032,23 @@ pub(crate) fn solve_compiled(
                     params,
                     ..
                 } => {
+                    let mut eff_params = *params;
+                    if fault_state
+                        .diode_failed
+                        .get(component_id)
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        eff_params.failed_open = true;
+                    }
                     let v_old = diode_vj[component_id];
-                    let j_pos = if params.rs_ohms > 0.0 {
+                    let j_pos = if eff_params.rs_ohms > 0.0 {
                         *internal_node
                     } else {
                         *anode
                     };
                     let v_raw = node_v(j_pos) - node_v(*cathode);
-                    let v_next = limit_junction_voltage(v_raw, v_old, params);
+                    let v_next = limit_junction_voltage(v_raw, v_old, &eff_params);
                     let clamp_diff = (v_next - v_raw).abs();
                     if clamp_diff > max_clamp_diff {
                         max_clamp_diff = clamp_diff;
@@ -633,16 +1059,15 @@ pub(crate) fn solve_compiled(
                         max_step = dv;
                     }
 
-                    // True nonlinear constitutive check: I_Rs == I_shockley(v_raw)
-                    let eval_raw = evaluate_junction(params, v_raw);
-                    if params.rs_ohms > 0.0 {
-                        let i_rs = (node_v(*anode) - node_v(*internal_node)) / params.rs_ohms;
+                    let eval_raw = evaluate_junction(&eff_params, v_raw);
+                    if eff_params.rs_ohms > 0.0 {
+                        let i_rs = (node_v(*anode) - node_v(*internal_node)) / eff_params.rs_ohms;
                         let kcl_err = (i_rs - eval_raw.current_a).abs();
                         if kcl_err > max_nl_kcl_err {
                             max_nl_kcl_err = kcl_err;
                         }
                     } else {
-                        let eval_old = evaluate_junction(params, v_old);
+                        let eval_old = evaluate_junction(&eff_params, v_old);
                         let cur_err = (eval_raw.current_a - eval_old.current_a).abs();
                         if cur_err > max_nl_kcl_err {
                             max_nl_kcl_err = cur_err;
@@ -780,6 +1205,84 @@ pub(crate) fn solve_compiled(
 
                     mosfet_st.insert(component_id.clone(), next_arr);
                 }
+                CompiledElement::BuckRegulator {
+                    component_id,
+                    vin,
+                    gnd,
+                    vout,
+                    v_out_v,
+                    v_in_min_v,
+                    efficiency,
+                    r_out_ohms,
+                    quiescent_a,
+                    destroyed,
+                    vsrc_idx,
+                    ..
+                } => {
+                    let is_destroyed = fault_state
+                        .buck_destroyed
+                        .get(component_id)
+                        .copied()
+                        .unwrap_or(*destroyed);
+                    let (vin_old, vout_old, iout_old) = buck_st[component_id];
+                    let vin_raw = node_v(*vin) - node_v(*gnd);
+                    let vout_raw = node_v(*vout) - node_v(*gnd);
+                    let iout_raw = x[num_non_gnd + *vsrc_idx];
+                    let dv_lim = 2.5;
+                    let dvin = vin_raw - vin_old;
+                    let prev_dvin = buck_prev_dv.get(component_id).copied().unwrap_or(0.0);
+                    let vin_next = if dvin.abs() > dv_lim {
+                        vin_old + dvin.signum() * dv_lim
+                    } else if dvin * prev_dvin < 0.0 && dvin.abs() > 0.01 {
+                        vin_old + 0.55 * dvin
+                    } else {
+                        vin_raw
+                    };
+                    buck_prev_dv.insert(component_id.clone(), dvin);
+                    max_clamp_diff = max_clamp_diff.max((vin_next - vin_raw).abs());
+                    let dv_in = (vin_next - vin_old).abs();
+                    let dv_out = (vout_raw - vout_old).abs();
+                    let di_out = (iout_raw - iout_old).abs();
+                    let tol_in = config.abs_tol + config.rel_tol * vin_next.abs().max(vin_old.abs());
+                    let tol_out = config.abs_tol + config.rel_tol * vout_raw.abs().max(vout_old.abs());
+                    if dv_in > tol_in && dv_in > max_step {
+                        max_step = dv_in;
+                    }
+                    if dv_out > tol_out && dv_out > max_step {
+                        max_step = dv_out;
+                    }
+                    if di_out > config.abs_tol && di_out > max_step {
+                        max_step = di_out;
+                    }
+
+                    let (i_in_raw, r_eff_raw, v_targ_raw, _, _) = eval_buck_branch_i_in(
+                        vin_raw,
+                        vout_raw,
+                        iout_raw,
+                        *v_out_v,
+                        *v_in_min_v,
+                        *efficiency,
+                        *r_out_ohms,
+                        *quiescent_a,
+                        is_destroyed,
+                    );
+                    let (i_in_old, _, _, _, _) = eval_buck_branch_i_in(
+                        vin_old,
+                        vout_old,
+                        iout_old,
+                        *v_out_v,
+                        *v_in_min_v,
+                        *efficiency,
+                        *r_out_ohms,
+                        *quiescent_a,
+                        is_destroyed,
+                    );
+                    let kvl_err = (vout_raw + r_eff_raw * iout_raw - v_targ_raw).abs();
+                    max_nl_kcl_err = max_nl_kcl_err
+                        .max((i_in_raw - i_in_old).abs())
+                        .max(kvl_err);
+                    buck_st.insert(component_id.clone(), (vin_next, vout_raw, iout_raw));
+                }
                 _ => {}
             }
         }
@@ -825,6 +1328,7 @@ pub(crate) fn solve_compiled(
         diode_junction_voltages: diode_vj,
         bjt_junction_voltages: bjt_vj,
         mosfet_states: mosfet_st,
+        buck_states: buck_st,
         diagnostics,
     }
 }
@@ -839,7 +1343,10 @@ pub(crate) struct ExtractedResults {
 pub(crate) fn extract_results(
     compiled: &CompiledCircuit,
     step: &MnaStepOutput,
+    sim_time_s: f64,
     cap_companions: &BTreeMap<String, CapacitorCompanion>,
+    ind_companions: &BTreeMap<String, InductorCompanion>,
+    fault_state: &RuntimeFaultState,
 ) -> ExtractedResults {
     let mut terminal_voltages = BTreeMap::new();
     let mut branch_currents = BTreeMap::new();
@@ -943,6 +1450,38 @@ pub(crate) fn extract_results(
                     },
                 );
             }
+            CompiledElement::AcVoltageSource {
+                component_id,
+                pos,
+                neg,
+                v_rms,
+                freq_hz,
+                phase_deg,
+                dc_offset_v,
+                vsrc_idx,
+                ..
+            } => {
+                let delivered = -step.vsrc_currents[*vsrc_idx];
+                let dv = v(*pos) - v(*neg);
+                let v_inst = ac_source_instant_voltage(
+                    *v_rms,
+                    *freq_hz,
+                    *phase_deg,
+                    *dc_offset_v,
+                    sim_time_s,
+                );
+                branch_currents.insert(component_id.clone(), delivered);
+                component_states.insert(
+                    component_id.clone(),
+                    ComponentOperatingState::AcSource {
+                        instant_voltage_v: v_inst,
+                        v_rms: *v_rms,
+                        freq_hz: *freq_hz,
+                        delivered_current_a: delivered,
+                        power_w: dv * delivered,
+                    },
+                );
+            }
             CompiledElement::CurrentSource {
                 component_id,
                 pos,
@@ -982,6 +1521,65 @@ pub(crate) fn extract_results(
                     },
                 );
             }
+            CompiledElement::Inductor {
+                component_id,
+                a,
+                b,
+                int_node,
+                inductance_h,
+                ..
+            } => {
+                let v_ind = v(*int_node) - v(*b);
+                let i_l = if let Some(comp) = ind_companions.get(component_id) {
+                    comp.g_eq * v_ind + comp.i_eq
+                } else {
+                    0.0
+                };
+                branch_currents.insert(component_id.clone(), i_l);
+                component_states.insert(
+                    component_id.clone(),
+                    ComponentOperatingState::Inductor {
+                        voltage_v: v(*a) - v(*b),
+                        current_a: i_l,
+                        energy_j: 0.5 * inductance_h * i_l * i_l,
+                    },
+                );
+            }
+            CompiledElement::Fuse {
+                component_id,
+                a,
+                b,
+                i2t_melt_a2s,
+                r_cold_ohms,
+                blown,
+                ..
+            } => {
+                let is_blown = fault_state
+                    .fuse_blown
+                    .get(component_id)
+                    .copied()
+                    .unwrap_or(*blown);
+                let i = if is_blown {
+                    (v(*a) - v(*b)) * 1e-9
+                } else {
+                    (v(*a) - v(*b)) / r_cold_ohms.max(1e-3)
+                };
+                let i2t_acc = fault_state
+                    .fuse_i2t
+                    .get(component_id)
+                    .copied()
+                    .unwrap_or(0.0);
+                branch_currents.insert(component_id.clone(), i);
+                component_states.insert(
+                    component_id.clone(),
+                    ComponentOperatingState::Fuse {
+                        current_a: i,
+                        i2t_accumulated_a2s: i2t_acc,
+                        i2t_melt_a2s: *i2t_melt_a2s,
+                        blown: is_blown,
+                    },
+                );
+            }
             CompiledElement::Switch {
                 component_id,
                 a,
@@ -1009,6 +1607,140 @@ pub(crate) fn extract_results(
                 };
                 component_states.insert(component_id.clone(), state);
             }
+            CompiledElement::DpstSwitch {
+                component_id,
+                a1,
+                b1,
+                a2,
+                b2,
+                closed,
+                r_on_ohms,
+            } => {
+                let g = if *closed { 1.0 / r_on_ohms } else { 1e-11 };
+                let i1 = (v(*a1) - v(*b1)) * g;
+                let i2 = (v(*a2) - v(*b2)) * g;
+                branch_currents.insert(component_id.clone(), i1);
+                branch_currents.insert(format!("{component_id}:pole1"), i1);
+                branch_currents.insert(format!("{component_id}:pole2"), i2);
+                component_states.insert(
+                    component_id.clone(),
+                    ComponentOperatingState::DpstSwitch {
+                        closed: *closed,
+                        pole1_current_a: i1,
+                        pole2_current_a: i2,
+                    },
+                );
+            }
+            CompiledElement::Transformer {
+                component_id,
+                p1,
+                p2,
+                s1,
+                s2,
+                turns_ratio,
+                r_mag_ohms,
+                vsrc_idx,
+                ..
+            } => {
+                let i_sec = step.vsrc_currents[*vsrc_idx];
+                let v_pri = v(*p1) - v(*p2);
+                let v_sec = v(*s1) - v(*s2);
+                let i_pri = *turns_ratio * i_sec + v_pri / r_mag_ohms.max(1.0);
+                branch_currents.insert(component_id.clone(), i_sec);
+                branch_currents.insert(format!("{component_id}:pri"), i_pri);
+                branch_currents.insert(format!("{component_id}:sec"), i_sec);
+                component_states.insert(
+                    component_id.clone(),
+                    ComponentOperatingState::Transformer {
+                        v_pri_v: v_pri,
+                        v_sec_v: v_sec,
+                        i_pri_a: i_pri,
+                        i_sec_a: i_sec,
+                        turns_ratio: *turns_ratio,
+                    },
+                );
+            }
+            CompiledElement::CurrentTransformer {
+                component_id,
+                p1,
+                p2,
+                s1,
+                s2,
+                sec_int,
+                turns_ratio,
+                r_pri_ohms,
+                r_sec_ohms,
+                cancelled,
+                ..
+            } => {
+                let i_pri = (v(*p1) - v(*p2)) / r_pri_ohms;
+                let i_sec = (v(*sec_int) - v(*s1)) / r_sec_ohms;
+                let v_sec = v(*s1) - v(*s2);
+                branch_currents.insert(component_id.clone(), i_sec);
+                branch_currents.insert(format!("{component_id}:pri"), i_pri);
+                component_states.insert(
+                    component_id.clone(),
+                    ComponentOperatingState::CurrentTransformer {
+                        i_pri_a: i_pri,
+                        i_sec_a: i_sec,
+                        v_sec_v: v_sec,
+                        turns_ratio: *turns_ratio,
+                        cancelled: *cancelled,
+                        open_secondary_hazard: v_sec.abs() > 12.0 && !*cancelled,
+                    },
+                );
+            }
+            CompiledElement::BuckRegulator {
+                component_id,
+                vin,
+                gnd,
+                vout,
+                v_out_v,
+                v_in_min_v,
+                efficiency,
+                r_out_ohms,
+                quiescent_a,
+                destroyed,
+                vsrc_idx,
+                ..
+            } => {
+                let is_destroyed = fault_state
+                    .buck_destroyed
+                    .get(component_id)
+                    .copied()
+                    .unwrap_or(*destroyed);
+                let v_in = v(*vin) - v(*gnd);
+                let v_out = v(*vout) - v(*gnd);
+                let i_out_deliv = step.vsrc_currents[*vsrc_idx];
+                let (i_in, _, _, _, _) = eval_buck_branch_i_in(
+                    v_in,
+                    v_out,
+                    i_out_deliv,
+                    *v_out_v,
+                    *v_in_min_v,
+                    *efficiency,
+                    *r_out_ohms,
+                    *quiescent_a,
+                    is_destroyed,
+                );
+                let regulating = !is_destroyed && v_in >= *v_in_min_v;
+                let uvlo = !is_destroyed && v_in < *v_in_min_v;
+                branch_currents.insert(component_id.clone(), i_in);
+                branch_currents.insert(format!("{component_id}:in"), i_in);
+                branch_currents.insert(format!("{component_id}:out"), i_out_deliv);
+                component_states.insert(
+                    component_id.clone(),
+                    ComponentOperatingState::BuckRegulator {
+                        v_in_v: v_in,
+                        v_out_v: v_out,
+                        i_in_a: i_in,
+                        i_out_a: i_out_deliv,
+                        regulating,
+                        uvlo,
+                        destroyed: is_destroyed,
+                    },
+                );
+            }
             CompiledElement::Diode {
                 component_id,
                 anode,
@@ -1017,30 +1749,38 @@ pub(crate) fn extract_results(
                 params,
                 device_kind,
             } => {
+                let is_failed = fault_state
+                    .diode_failed
+                    .get(component_id)
+                    .copied()
+                    .unwrap_or(params.failed_open);
+                let mut eff_params = *params;
+                eff_params.failed_open = is_failed;
                 let dv = v(*anode) - v(*cathode);
-                let j_pos = if params.rs_ohms > 0.0 {
+                let j_pos = if eff_params.rs_ohms > 0.0 {
                     *internal_node
                 } else {
                     *anode
                 };
                 let vj = v(j_pos) - v(*cathode);
-                let i = if params.rs_ohms > 0.0 {
-                    (v(*anode) - v(*internal_node)) / params.rs_ohms
+                let i = if eff_params.rs_ohms > 0.0 {
+                    (v(*anode) - v(*internal_node)) / eff_params.rs_ohms
                 } else {
-                    evaluate_junction(params, vj).current_a
+                    evaluate_junction(&eff_params, vj).current_a
                 };
-                let region = classify_diode_region(params, vj, i);
+                let region = classify_diode_region(&eff_params, vj, i);
                 let clamping = matches!(
                     region,
                     DiodeOperatingRegion::ReverseBreakdown
                         | DiodeOperatingRegion::ClampingPositive
                         | DiodeOperatingRegion::ClampingNegative
                 );
-                let conducting = match device_kind {
-                    DiodeDeviceKind::Zener | DiodeDeviceKind::Tvs => i.abs() > 1e-6,
-                    DiodeDeviceKind::Standard => i > 1e-6 || clamping,
-                    DiodeDeviceKind::Led => i > 1e-6,
-                };
+                let conducting = !is_failed
+                    && match device_kind {
+                        DiodeDeviceKind::Zener | DiodeDeviceKind::Tvs => i.abs() > 1e-6,
+                        DiodeDeviceKind::Standard => i > 1e-6 || clamping,
+                        DiodeDeviceKind::Led => i > 1e-6,
+                    };
                 let power_w = dv * i;
                 branch_currents.insert(component_id.clone(), i);
                 let state = match device_kind {
@@ -1076,6 +1816,7 @@ pub(crate) fn extract_results(
                         conducting,
                         region,
                         power_w,
+                        failed_open: is_failed,
                     },
                 };
                 component_states.insert(component_id.clone(), state);
@@ -1226,8 +1967,25 @@ pub(crate) fn extract_results(
 pub fn solve_dc(graph: &CircuitGraph, config: &SolverConfig) -> DcSolution {
     let compiled = compile_graph(graph, CompilationMode::Dc);
     let empty_caps = BTreeMap::new();
-    let step = solve_compiled(&compiled, &empty_caps, None, config);
-    let extracted = extract_results(&compiled, &step, &empty_caps);
+    let empty_inds = BTreeMap::new();
+    let empty_faults = RuntimeFaultState::default();
+    let step = solve_compiled(
+        &compiled,
+        0.0,
+        &empty_caps,
+        &empty_inds,
+        &empty_faults,
+        None,
+        config,
+    );
+    let extracted = extract_results(
+        &compiled,
+        &step,
+        0.0,
+        &empty_caps,
+        &empty_inds,
+        &empty_faults,
+    );
 
     DcSolution {
         converged: step.converged,
@@ -1328,6 +2086,32 @@ pub fn verify_kcl_kvl(graph: &CircuitGraph, sol: &DcSolution) -> KclKvlReport {
                 let expected_dv = voltage_v - i_delivered * internal_resistance_ohms;
                 max_kvl_error_v = max_kvl_error_v.max((terminal_dv - expected_dv).abs());
             }
+            CompiledElement::AcVoltageSource {
+                component_id,
+                pos,
+                neg,
+                internal_node,
+                v_rms,
+                freq_hz,
+                phase_deg,
+                dc_offset_v,
+                internal_resistance_ohms,
+                ..
+            } => {
+                let v_inst =
+                    ac_source_instant_voltage(*v_rms, *freq_hz, *phase_deg, *dc_offset_v, 0.0);
+                let i_delivered = sol.branch_currents[component_id];
+                if let (Some(int_node), Some(r_int)) = (internal_node, internal_resistance_ohms) {
+                    add_kcl(*neg, *int_node, i_delivered);
+                    let i_r = (v(*int_node) - v(*pos)) / r_int;
+                    add_kcl(*int_node, *pos, i_r);
+                    max_kvl_error_v =
+                        max_kvl_error_v.max(((v(*int_node) - v(*neg)) - v_inst).abs());
+                } else {
+                    add_kcl(*neg, *pos, i_delivered);
+                    max_kvl_error_v = max_kvl_error_v.max(((v(*pos) - v(*neg)) - v_inst).abs());
+                }
+            }
             CompiledElement::CurrentSource {
                 pos,
                 neg,
@@ -1336,7 +2120,16 @@ pub fn verify_kcl_kvl(graph: &CircuitGraph, sol: &DcSolution) -> KclKvlReport {
             } => {
                 add_kcl(*neg, *pos, *current_a);
             }
-            CompiledElement::Capacitor { .. } => {}
+            CompiledElement::Capacitor { .. } | CompiledElement::Inductor { .. } => {}
+            CompiledElement::Fuse {
+                component_id,
+                a,
+                b,
+                ..
+            } => {
+                let i = sol.branch_currents[component_id];
+                add_kcl(*a, *b, i);
+            }
             CompiledElement::Switch {
                 component_id,
                 a,
@@ -1350,6 +2143,76 @@ pub fn verify_kcl_kvl(graph: &CircuitGraph, sol: &DcSolution) -> KclKvlReport {
                 if *closed {
                     max_kvl_error_v = max_kvl_error_v.max(((v(*a) - v(*b)) - i * r_on_ohms).abs());
                 }
+            }
+            CompiledElement::DpstSwitch {
+                component_id,
+                a1,
+                b1,
+                a2,
+                b2,
+                ..
+            } => {
+                let i1 = sol.branch_currents[&format!("{component_id}:pole1")];
+                let i2 = sol.branch_currents[&format!("{component_id}:pole2")];
+                add_kcl(*a1, *b1, i1);
+                add_kcl(*a2, *b2, i2);
+            }
+            CompiledElement::Transformer {
+                component_id,
+                p1,
+                p2,
+                s1,
+                s2,
+                isolation_bleed_ohms,
+                ..
+            } => {
+                let i_pri = sol.branch_currents[&format!("{component_id}:pri")];
+                let i_sec = sol.branch_currents[&format!("{component_id}:sec")];
+                add_kcl(*p1, *p2, i_pri);
+                add_kcl(*s2, *s1, i_sec);
+                add_kcl(*s2, 0, v(*s2) / isolation_bleed_ohms.max(1.0));
+                add_kcl(*p2, 0, v(*p2) / isolation_bleed_ohms.max(1.0));
+            }
+            CompiledElement::CurrentTransformer {
+                component_id,
+                p1,
+                p2,
+                s1,
+                s2,
+                sec_int,
+                r_sec_ohms,
+                r_clamp_open_ohms,
+                polarity_sign,
+                cancelled,
+                turns_ratio,
+                isolation_bleed_ohms,
+                ..
+            } => {
+                let i_pri = sol.branch_currents[&format!("{component_id}:pri")];
+                let i_sec = (v(*sec_int) - v(*s1)) / r_sec_ohms;
+                let i_clamp = (v(*sec_int) - v(*s2)) / r_clamp_open_ohms;
+                let i_vccs = if *cancelled {
+                    0.0
+                } else {
+                    (*polarity_sign) * i_pri / turns_ratio
+                };
+                add_kcl(*p1, *p2, i_pri);
+                add_kcl(*sec_int, *s1, i_sec);
+                add_kcl(*sec_int, *s2, i_clamp);
+                add_kcl(*s2, *sec_int, i_vccs);
+                add_kcl(*s2, 0, v(*s2) / isolation_bleed_ohms.max(1.0));
+            }
+            CompiledElement::BuckRegulator {
+                component_id,
+                vin,
+                gnd,
+                vout,
+                ..
+            } => {
+                let i_in = sol.branch_currents[&format!("{component_id}:in")];
+                let i_out_deliv = sol.branch_currents[&format!("{component_id}:out")];
+                add_kcl(*vin, *gnd, i_in);
+                add_kcl(*gnd, *vout, i_out_deliv);
             }
             CompiledElement::Diode {
                 component_id,

@@ -32,6 +32,8 @@ export interface DiodeModelParamsInput {
   ibvA?: number;
   nbv?: number;
   bidirectional?: boolean;
+  maxSurgeCurrentA?: number | null;
+  failedOpen?: boolean;
 }
 
 export type BjtPolarity = 'npn' | 'pnp';
@@ -85,10 +87,60 @@ export type ComponentKindInput =
       voltage_v: number;
       internal_resistance_ohms: number | null;
     }
+  | {
+      type: 'ac_voltage_source';
+      v_rms: number;
+      freq_hz: number;
+      phase_deg?: number;
+      dc_offset_v?: number;
+      internal_resistance_ohms?: number | null;
+    }
   | { type: 'current_source'; current_a: number }
   | { type: 'capacitor'; capacitance_f: number; initial_voltage_v: number }
+  | {
+      type: 'inductor';
+      inductance_h: number;
+      series_resistance_ohms?: number;
+      initial_current_a?: number;
+    }
+  | {
+      type: 'fuse';
+      rating_a: number;
+      i2t_melt_a2s: number;
+      r_cold_ohms?: number;
+      blown?: boolean;
+    }
   | { type: 'spst_switch'; closed: boolean; r_on_ohms: number }
+  | { type: 'dpst_switch'; closed: boolean; r_on_ohms?: number }
   | { type: 'push_button'; pressed: boolean; r_on_ohms: number }
+  | {
+      type: 'transformer';
+      turns_ratio: number;
+      r_pri_ohms?: number;
+      r_sec_ohms?: number;
+      r_mag_ohms?: number;
+      isolation_bleed_ohms?: number;
+    }
+  | {
+      type: 'current_transformer';
+      turns_ratio: number;
+      r_pri_ohms?: number;
+      r_sec_ohms?: number;
+      r_clamp_open_ohms?: number;
+      polarity_sign?: number;
+      cancelled?: boolean;
+      isolation_bleed_ohms?: number;
+    }
+  | {
+      type: 'buck_regulator';
+      v_out_v: number;
+      v_in_min_v: number;
+      v_in_max_v: number;
+      efficiency: number;
+      r_out_ohms?: number;
+      quiescent_a?: number;
+      destroyed?: boolean;
+    }
   | { type: 'diode'; params: DiodeModelParamsInput }
   | { type: 'led'; params: DiodeModelParamsInput }
   | { type: 'zener_diode'; params: DiodeModelParamsInput }
@@ -134,6 +186,14 @@ export type ParameterUpdateInput =
   | { kind: 'current_source'; current_a: number }
   | { kind: 'capacitor_capacitance'; capacitance_f: number }
   | { kind: 'capacitor_initial_voltage'; initial_voltage_v: number }
+  | { kind: 'ac_voltage_source'; v_rms: number; freq_hz: number; phase_deg?: number }
+  | { kind: 'dpst_switch_closed'; closed: boolean }
+  | { kind: 'fuse_blown'; blown: boolean }
+  | { kind: 'buck_destroyed'; destroyed: boolean }
+  | { kind: 'diode_failed_open'; failed_open: boolean }
+  | { kind: 'current_transformer_config'; polarity_sign: number; cancelled: boolean; turns_ratio: number }
+  | { kind: 'transformer_turns_ratio'; turns_ratio: number }
+  | { kind: 'repair_all_faults' }
   | { kind: 'diode_params'; params: DiodeModelParamsInput }
   | { kind: 'bjt_params'; params: BjtModelParamsInput }
   | { kind: 'mosfet_params'; params: MosfetModelParamsInput };
@@ -158,6 +218,7 @@ export type ComponentOperatingStateData =
       conducting: boolean;
       region?: DiodeOperatingRegion;
       power_w: number;
+      failed_open?: boolean;
     }
   | {
       kind: 'led';
@@ -216,9 +277,40 @@ export type ComponentOperatingStateData =
       power_w: number;
     }
   | { kind: 'switch'; closed: boolean; current_a: number }
+  | { kind: 'dpst_switch'; closed: boolean; pole1_current_a: number; pole2_current_a: number }
+  | { kind: 'fuse'; current_a: number; i2t_accumulated_a2s: number; i2t_melt_a2s: number; blown: boolean }
+  | { kind: 'inductor'; voltage_v: number; current_a: number; energy_j: number }
   | { kind: 'push_button'; pressed: boolean; current_a: number }
   | { kind: 'voltage_source'; voltage_v: number; delivered_current_a: number; power_w: number }
-  | { kind: 'current_source'; current_a: number; voltage_drop_v: number };
+  | {
+      kind: 'ac_source';
+      instant_voltage_v: number;
+      v_rms: number;
+      freq_hz: number;
+      delivered_current_a: number;
+      power_w: number;
+    }
+  | { kind: 'current_source'; current_a: number; voltage_drop_v: number }
+  | { kind: 'transformer'; v_pri_v: number; v_sec_v: number; i_pri_a: number; i_sec_a: number; turns_ratio: number }
+  | {
+      kind: 'current_transformer';
+      i_pri_a: number;
+      i_sec_a: number;
+      v_sec_v: number;
+      turns_ratio: number;
+      cancelled: boolean;
+      open_secondary_hazard: boolean;
+    }
+  | {
+      kind: 'buck_regulator';
+      v_in_v: number;
+      v_out_v: number;
+      i_in_a: number;
+      i_out_a: number;
+      regulating: boolean;
+      uvlo: boolean;
+      destroyed: boolean;
+    };
 
 export interface DcSolutionData {
   converged: boolean;

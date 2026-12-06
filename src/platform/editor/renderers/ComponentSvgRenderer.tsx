@@ -3,12 +3,17 @@ import type { ComponentDefinition, PlacedComponentV1 } from '../../schema/types'
 import type { ComponentOperatingStateData } from '../../sim/protocol';
 import { PITCH_PX } from '../geometry';
 import { computeCapacitorDisplay, formatChargeCompact } from '../vizMath';
+import { PulseSvgRenderer } from './PulseSvgRenderers';
+import type { PulsePeripheralTelemetry } from '../../pulse/pulseTelemetryTypes';
 
 interface ComponentSvgRendererProps {
   instance: PlacedComponentV1;
   definition: ComponentDefinition;
   selected: boolean;
   operatingState?: ComponentOperatingStateData;
+  allOperatingStates?: Record<string, ComponentOperatingStateData>;
+  terminalVoltages?: Record<string, number> | null;
+  pulseTelemetry?: PulsePeripheralTelemetry | null;
   hoveredTerminalKey: string | null;
   wireStartKey: string | null;
   onSelect: (e: React.MouseEvent) => void;
@@ -43,6 +48,9 @@ export const ComponentSvgRenderer: React.FC<ComponentSvgRendererProps> = ({
   definition,
   selected,
   operatingState,
+  allOperatingStates,
+  terminalVoltages,
+  pulseTelemetry,
   hoveredTerminalKey,
   wireStartKey,
   onSelect,
@@ -55,6 +63,19 @@ export const ComponentSvgRenderer: React.FC<ComponentSvgRendererProps> = ({
   const rendererId = definition.visual.rendererId;
 
   const renderBody = () => {
+    if (rendererId.startsWith('pulse_')) {
+      return (
+        <PulseSvgRenderer
+          instance={instance}
+          definition={definition}
+          selected={selected}
+          operatingState={operatingState}
+          allOperatingStates={allOperatingStates}
+          terminalVoltages={terminalVoltages}
+          pulseTelemetry={pulseTelemetry}
+        />
+      );
+    }
     switch (rendererId) {
       case 'resistor': {
         const r = Number(p.resistanceOhms ?? 220);

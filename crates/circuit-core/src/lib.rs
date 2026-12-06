@@ -1,6 +1,7 @@
 pub mod bjt;
 pub mod diode;
 pub mod graph;
+pub mod inductor;
 pub mod linalg;
 pub mod mna;
 pub mod mosfet;
@@ -16,6 +17,7 @@ pub use diode::{
     classify_diode_region, evaluate_junction, limit_junction_voltage, DiodeEvaluation,
     DiodeModelParams, DiodeOperatingRegion,
 };
+pub use inductor::InductorState;
 pub use mosfet::{
     evaluate_mosfet_channel, limit_mosfet_vgs, MosfetChannelEval, MosfetModelParams,
     MosfetOperatingRegion, MosfetPolarity,

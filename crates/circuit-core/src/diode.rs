@@ -51,6 +51,12 @@ pub struct DiodeModelParams {
     /// When true, models an odd-symmetric bidirectional TVS clamp at +B_v and -B_v (requires `bv_v`)
     #[serde(default)]
     pub bidirectional: bool,
+    /// Optional peak forward surge rating I_FSM (A). Exceeding it in solver latches `failed_open = true`.
+    #[serde(default)]
+    pub max_surge_current_a: Option<f64>,
+    /// True once junction fails open-circuit due to surge overcurrent or reverse polarity destruction.
+    #[serde(default)]
+    pub failed_open: bool,
 }
 
 impl DiodeModelParams {
@@ -67,6 +73,8 @@ impl DiodeModelParams {
             ibv_a: 1e-3,
             nbv: 1.0,
             bidirectional: false,
+            max_surge_current_a: None,
+            failed_open: false,
         }
     }
 
@@ -83,6 +91,8 @@ impl DiodeModelParams {
             ibv_a: 1e-4,
             nbv: 1.0,
             bidirectional: false,
+            max_surge_current_a: None,
+            failed_open: false,
         }
     }
 
@@ -98,6 +108,8 @@ impl DiodeModelParams {
             ibv_a: 1e-3,
             nbv: 1.0,
             bidirectional: false,
+            max_surge_current_a: None,
+            failed_open: false,
         }
     }
 
@@ -114,6 +126,8 @@ impl DiodeModelParams {
             ibv_a: 5.0e-3,
             nbv: 1.0,
             bidirectional: false,
+            max_surge_current_a: None,
+            failed_open: false,
         }
     }
 
@@ -130,6 +144,8 @@ impl DiodeModelParams {
             ibv_a: 1.0e-3,
             nbv: 1.2,
             bidirectional: false,
+            max_surge_current_a: None,
+            failed_open: false,
         }
     }
 
@@ -208,6 +224,11 @@ impl DiodeModelParams {
         if !self.nbv.is_finite() || self.nbv <= 0.0 {
             return Err(format!("Diode breakdown ideality factor n_bv must be > 0 (got {}).", self.nbv));
         }
+        if let Some(max_i) = self.max_surge_current_a {
+            if !max_i.is_finite() || max_i <= 0.0 {
+                return Err(format!("Diode surge current rating I_FSM must be > 0 (got {max_i})."));
+            }
+        }
         Ok(())
     }
 }
@@ -247,6 +268,15 @@ fn eval_shifted_exp(u: f64, bv: f64, scale_v: f64, i_scale: f64) -> (f64, f64) {
 /// Evaluates the intrinsic junction (excluding external R_s, which is stamped as a linear
 /// resistor to an internal junction node for exact Newton-Raphson convergence).
 pub fn evaluate_junction(params: &DiodeModelParams, v_j: f64) -> DiodeEvaluation {
+    if params.failed_open {
+        let g_open = params.g_min.max(1e-12);
+        return DiodeEvaluation {
+            current_a: g_open * v_j,
+            conductance_s: g_open,
+            ieq_a: 0.0,
+        };
+    }
+
     let g_parallel = params.g_leak_s.max(0.0) + params.g_min.max(0.0);
 
     if params.bidirectional {
@@ -357,6 +387,9 @@ pub fn classify_diode_region(
     v_j: f64,
     current_a: f64,
 ) -> DiodeOperatingRegion {
+    if params.failed_open {
+        return DiodeOperatingRegion::Cutoff;
+    }
     let knee_margin = 5.0 * params.nbv_vt();
     if params.bidirectional {
         if let Some(bv) = params.bv_v {

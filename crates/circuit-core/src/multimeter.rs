@@ -63,7 +63,9 @@ fn validate_probe_terminal(graph: &CircuitGraph, probe: &TerminalRef) -> Result<
             }
             Ok(false)
         }
-        ComponentKind::VoltageSource { .. } | ComponentKind::CurrentSource { .. } => {
+        ComponentKind::VoltageSource { .. }
+        | ComponentKind::AcVoltageSource { .. }
+        | ComponentKind::CurrentSource { .. } => {
             if !comp.declared_pins().contains(&probe.pin_id.as_str()) {
                 return Err(format!(
                     "Probe pin '{}' does not exist on component '{}'.",
@@ -109,13 +111,18 @@ fn is_dc_conducting_component(comp: &Component) -> bool {
     match &comp.kind {
         ComponentKind::Resistor { .. }
         | ComponentKind::Potentiometer { .. }
+        | ComponentKind::Inductor { .. }
+        | ComponentKind::Transformer { .. }
+        | ComponentKind::CurrentTransformer { .. }
         | ComponentKind::Diode { .. }
         | ComponentKind::Led { .. }
         | ComponentKind::ZenerDiode { .. }
         | ComponentKind::TvsDiode { .. }
         | ComponentKind::Bjt { .. }
         | ComponentKind::Mosfet { .. } => true,
+        ComponentKind::Fuse { blown, .. } => !blown,
         ComponentKind::SpstSwitch { closed, .. } => *closed,
+        ComponentKind::DpstSwitch { closed, .. } => *closed,
         ComponentKind::PushButton { pressed, .. } => *pressed,
         _ => false,
     }
@@ -190,7 +197,9 @@ pub fn measure_impedance(
 
     for comp in &graph.components {
         match &comp.kind {
-            ComponentKind::VoltageSource { .. } | ComponentKind::CurrentSource { .. } => {
+            ComponentKind::VoltageSource { .. }
+            | ComponentKind::AcVoltageSource { .. }
+            | ComponentKind::CurrentSource { .. } => {
                 source_ids.insert(comp.id.clone());
             }
             ComponentKind::Breadboard { kind, profile } => {
@@ -218,6 +227,19 @@ pub fn measure_impedance(
 
     for comp in &graph.components {
         if is_dc_conducting_component(comp) {
+            if let ComponentKind::DpstSwitch { .. } = &comp.kind {
+                add_edge(&format!("{}:a1", comp.id), &format!("{}:b1", comp.id));
+                add_edge(&format!("{}:a2", comp.id), &format!("{}:b2", comp.id));
+                continue;
+            }
+            if matches!(
+                comp.kind,
+                ComponentKind::Transformer { .. } | ComponentKind::CurrentTransformer { .. }
+            ) {
+                add_edge(&format!("{}:p1", comp.id), &format!("{}:p2", comp.id));
+                add_edge(&format!("{}:s1", comp.id), &format!("{}:s2", comp.id));
+                continue;
+            }
             if let ComponentKind::Mosfet { params } = &comp.kind {
                 if params.g_gate_leak_s <= 1e-9 {
                     // Gate oxide is insulated in DC ohmmeter tests; only connect D <-> S (<-> Body)

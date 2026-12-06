@@ -1,5 +1,11 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Maximize2, Minus, Plus } from 'lucide-react';
+import {
+  PULSE_VIEWPORT_PRESETS,
+  PULSE_ZONE_BOXES,
+  isPulseV4Project,
+} from '../pulse/defaultPulseProject';
+import type { PulsePeripheralTelemetry } from '../pulse/pulseTelemetryTypes';
 import type {
   CircuitProjectV1,
   PlacedComponentV1,
@@ -33,6 +39,7 @@ interface StudioCanvasProps {
   selectedComponentId: string | null;
   selectedWireId: string | null;
   operatingStates: Record<string, ComponentOperatingStateData>;
+  pulseTelemetry?: PulsePeripheralTelemetry | null;
   showVoltageOverlay?: boolean;
   terminalVoltages?: Record<string, number> | null;
   wireCurrents?: Record<string, number> | null;
@@ -62,6 +69,7 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = React.memo(({
   selectedComponentId,
   selectedWireId,
   operatingStates,
+  pulseTelemetry,
   showVoltageOverlay = false,
   terminalVoltages,
   wireCurrents,
@@ -77,6 +85,7 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = React.memo(({
 }) => {
   const {
     vb,
+    setVb,
     svgRef,
     toWorldXY,
     zoomAt,
@@ -86,6 +95,24 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = React.memo(({
     endPan,
     zoomPct,
   } = useSvgViewport(INITIAL_VIEWBOX);
+
+  const isPulseBench = useMemo(() => isPulseV4Project(project), [project]);
+  const lastViewKeyRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const viewKey = `${project.id}:${isPulseBench ? 'pulse' : 'std'}`;
+    if (lastViewKeyRef.current === viewKey) return;
+    lastViewKeyRef.current = viewKey;
+    setVb(isPulseBench ? PULSE_VIEWPORT_PRESETS[0].box : INITIAL_VIEWBOX);
+  }, [project.id, isPulseBench, setVb]);
+
+  const fitActiveView = () => {
+    if (isPulseBench) {
+      setVb(PULSE_VIEWPORT_PRESETS[0].box);
+    } else {
+      resetView();
+    }
+  };
 
   const [hoveredGroupId, setHoveredGroupId] = useState<string | null>(null);
   const [hoveredTerminal, setHoveredTerminal] = useState<TerminalEndpoint | null>(null);
@@ -249,6 +276,39 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = React.memo(({
         </defs>
         <rect x={-4000} y={-4000} width={10000} height={10000} fill="url(#studio-pitch-grid)" />
 
+        {/* Layer 0: PULSE v4 Hardware Zone Frames */}
+        {isPulseBench && (
+          <g data-testid="pulse-zone-frames" style={{ pointerEvents: 'none' }}>
+            {PULSE_ZONE_BOXES.map((zone) => (
+              <g key={zone.id}>
+                <rect
+                  x={zone.x}
+                  y={zone.y}
+                  width={zone.w}
+                  height={zone.h}
+                  rx={12}
+                  fill={zone.fill}
+                  fillOpacity={0.35}
+                  stroke={zone.stroke}
+                  strokeOpacity={0.45}
+                  strokeWidth={1.6}
+                  strokeDasharray="6 4"
+                />
+                <text
+                  x={zone.x + 12}
+                  y={zone.y + 18}
+                  fill={zone.stroke}
+                  fontSize="10.5"
+                  fontWeight="800"
+                  letterSpacing="0.06em"
+                >
+                  {zone.title}
+                </text>
+              </g>
+            ))}
+          </g>
+        )}
+
         {/* Layer 1: Breadboards */}
         {breadboards.map((board) => (
           <StudioBreadboardSvg
@@ -302,6 +362,9 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = React.memo(({
               definition={def}
               selected={selectedComponentId === comp.instanceId}
               operatingState={operatingStates[comp.instanceId]}
+              allOperatingStates={operatingStates}
+              terminalVoltages={terminalVoltages}
+              pulseTelemetry={pulseTelemetry}
               hoveredTerminalKey={hoveredTerminalKey}
               wireStartKey={wireStartKey}
               onSelect={() => {
@@ -670,7 +733,7 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = React.memo(({
         </button>
         <button
           type="button"
-          onClick={resetView}
+          onClick={fitActiveView}
           className="min-w-[44px] rounded-md px-1.5 py-1 font-mono text-[11px] font-bold text-slate-700 hover:bg-slate-100"
           title="Reset Zoom"
         >
@@ -686,13 +749,32 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = React.memo(({
         </button>
         <button
           type="button"
-          onClick={resetView}
+          onClick={fitActiveView}
           className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100"
           title="Fit Canvas"
         >
           <Maximize2 className="h-3 w-3" /> Fit
         </button>
       </div>
+
+      {isPulseBench && (
+        <div
+          data-testid="pulse-zone-presets"
+          className="absolute right-3 bottom-14 flex flex-wrap items-center gap-1 rounded-xl border border-slate-200 bg-white/95 px-2 py-1 shadow-md backdrop-blur-xs"
+        >
+          {PULSE_VIEWPORT_PRESETS.map((preset) => (
+            <button
+              key={preset.id}
+              type="button"
+              data-zone-preset={preset.id}
+              onClick={() => setVb(preset.box)}
+              className="rounded-md px-2 py-1 text-[10.5px] font-bold text-slate-700 hover:bg-sky-50 hover:text-sky-800"
+            >
+              {preset.label}
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 });
