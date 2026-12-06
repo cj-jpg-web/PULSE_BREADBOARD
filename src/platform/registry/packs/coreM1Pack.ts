@@ -449,6 +449,10 @@ export const CORE_M1_COMPONENTS: ComponentDefinition[] = [
       { key: 'n', label: 'Ideality Factor (n)', unit: '', defaultValue: 1.752, min: 0.5, max: 10, step: 0.05 },
       { key: 'vtV', label: 'Thermal Voltage (Vt)', unit: 'V', defaultValue: 0.02585, min: 0.005, max: 0.1, step: 0.0005 },
       { key: 'rsOhms', label: 'Series Resistance (Rs)', unit: 'Ω', defaultValue: 0.568, min: 0, max: 500, step: 0.05 },
+      { key: 'gLeakS', label: 'Reverse Leakage (G_leak)', unit: 'S', defaultValue: 2.5e-10, min: 0, max: 1e-2, step: 1e-10 },
+      { key: 'bvV', label: 'Reverse Breakdown (Bv)', unit: 'V', defaultValue: 100.0, min: 0.5, max: 2000, step: 1 },
+      { key: 'ibvA', label: 'Breakdown Current (Ibv)', unit: 'A', defaultValue: 1e-4, min: 1e-9, max: 1, step: 1e-5 },
+      { key: 'nbv', label: 'Breakdown Ideality (nbv)', unit: '', defaultValue: 1.0, min: 0.5, max: 10, step: 0.05 },
       { key: 'gMin', label: 'G_min Conditioning', unit: 'S', defaultValue: 1e-12, min: 1e-15, max: 1e-6, step: 1e-12 },
     ],
     electrical: {
@@ -456,7 +460,7 @@ export const CORE_M1_COMPONENTS: ComponentDefinition[] = [
       supportedAnalyses: { dc: true, transient: true, ac: false, spice: true },
       primitiveKind: 'diode',
       limitations: [
-        'Does not model reverse avalanche breakdown or junction recovery capacitance in M1 (M2).',
+        'Models forward Shockley conduction, Rs, parallel leakage, and reverse avalanche breakdown; does not model depletion capacitance or thermal self-heating yet.',
       ],
     },
   },

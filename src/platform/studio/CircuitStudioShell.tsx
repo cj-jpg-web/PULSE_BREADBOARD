@@ -71,6 +71,8 @@ function buildNextInstanceId(
     'core.capacitor': 'c',
     'core.led': 'led',
     'core.diode': 'd',
+    'core.zener_diode': 'dz',
+    'core.tvs_diode': 'tvs',
     'core.spst_switch': 'sw',
     'core.push_button': 'btn',
     'core.potentiometer': 'pot',

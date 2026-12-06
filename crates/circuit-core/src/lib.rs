@@ -6,11 +6,14 @@ pub mod multimeter;
 pub mod transient;
 pub mod types;
 
-pub use diode::{evaluate_junction, limit_junction_voltage, DiodeEvaluation, DiodeModelParams};
+pub use diode::{
+    classify_diode_region, evaluate_junction, limit_junction_voltage, DiodeEvaluation,
+    DiodeModelParams, DiodeOperatingRegion,
+};
 pub use graph::{
     breadboard_internal_group, breadboard_internal_group_for_profile, compile_graph,
     BreadboardKind, BreadboardProfile, CircuitGraph, CompilationMode, CompiledCircuit, Component,
-    ComponentKind, RailSegmentation, TerminalRef, Wire, WireKind,
+    ComponentKind, DiodeDeviceKind, RailSegmentation, TerminalRef, Wire, WireKind,
 };
 pub use linalg::{max_residual, solve_linear_system, LinearSolveError};
 pub use mna::{
@@ -34,10 +37,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn engine_status_reports_m1_5_instruments_viz() {
+    fn engine_status_reports_m2_1_advanced_diodes() {
         let status = engine_status();
         assert_eq!(status.engine_name, "pulse-circuit-core");
-        assert_eq!(status.stage, "m1.5-instruments-viz");
+        assert_eq!(status.stage, "m2.1-advanced-diodes");
         assert_eq!(status.schema_version, PROJECT_SCHEMA_VERSION);
         assert!(status.mna_solver_ready);
         assert_eq!(status.supported_measurement_modes.len(), 4);

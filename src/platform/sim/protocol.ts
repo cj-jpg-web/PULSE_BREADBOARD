@@ -14,12 +14,24 @@ export interface BreadboardProfileInput {
   customGroups?: string[][];
 }
 
+export type DiodeOperatingRegion =
+  | 'cutoff'
+  | 'forward_conduction'
+  | 'reverse_breakdown'
+  | 'clamping_positive'
+  | 'clamping_negative';
+
 export interface DiodeModelParamsInput {
   isA: number;
   n: number;
   vtV: number;
   rsOhms: number;
   gMin: number;
+  gLeakS?: number;
+  bvV?: number | null;
+  ibvA?: number;
+  nbv?: number;
+  bidirectional?: boolean;
 }
 
 export type ComponentKindInput =
@@ -42,7 +54,9 @@ export type ComponentKindInput =
   | { type: 'spst_switch'; closed: boolean; r_on_ohms: number }
   | { type: 'push_button'; pressed: boolean; r_on_ohms: number }
   | { type: 'diode'; params: DiodeModelParamsInput }
-  | { type: 'led'; params: DiodeModelParamsInput };
+  | { type: 'led'; params: DiodeModelParamsInput }
+  | { type: 'zener_diode'; params: DiodeModelParamsInput }
+  | { type: 'tvs_diode'; params: DiodeModelParamsInput };
 
 export interface CircuitComponentInput {
   id: string;
@@ -102,6 +116,7 @@ export type ComponentOperatingStateData =
       junction_voltage_v: number;
       current_a: number;
       conducting: boolean;
+      region?: DiodeOperatingRegion;
       power_w: number;
     }
   | {
@@ -110,6 +125,26 @@ export type ComponentOperatingStateData =
       junction_voltage_v: number;
       current_a: number;
       conducting: boolean;
+      region?: DiodeOperatingRegion;
+      power_w: number;
+    }
+  | {
+      kind: 'zener_diode';
+      voltage_v: number;
+      junction_voltage_v: number;
+      current_a: number;
+      conducting: boolean;
+      region: DiodeOperatingRegion;
+      power_w: number;
+    }
+  | {
+      kind: 'tvs_diode';
+      voltage_v: number;
+      junction_voltage_v: number;
+      current_a: number;
+      conducting: boolean;
+      clamping: boolean;
+      region: DiodeOperatingRegion;
       power_w: number;
     }
   | { kind: 'switch'; closed: boolean; current_a: number }

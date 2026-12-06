@@ -110,7 +110,9 @@ fn is_dc_conducting_component(comp: &Component) -> bool {
         ComponentKind::Resistor { .. }
         | ComponentKind::Potentiometer { .. }
         | ComponentKind::Diode { .. }
-        | ComponentKind::Led { .. } => true,
+        | ComponentKind::Led { .. }
+        | ComponentKind::ZenerDiode { .. }
+        | ComponentKind::TvsDiode { .. } => true,
         ComponentKind::SpstSwitch { closed, .. } => *closed,
         ComponentKind::PushButton { pressed, .. } => *pressed,
         _ => false,
@@ -287,10 +289,16 @@ pub fn measure_impedance(
 
     // Check nonlinear elements in either probe's neighborhood for diagnostic context
     let contains_nonlinear = graph.components.iter().any(|c| {
-        matches!(c.kind, ComponentKind::Diode { .. } | ComponentKind::Led { .. })
-            && c.declared_pins()
-                .iter()
-                .any(|p| dc_reachable.contains(&format!("{}:{p}", c.id)))
+        matches!(
+            c.kind,
+            ComponentKind::Diode { .. }
+                | ComponentKind::Led { .. }
+                | ComponentKind::ZenerDiode { .. }
+                | ComponentKind::TvsDiode { .. }
+        ) && c
+            .declared_pins()
+            .iter()
+            .any(|p| dc_reachable.contains(&format!("{}:{p}", c.id)))
     });
 
     if !dc_reachable.contains(&probe_neg.key()) {

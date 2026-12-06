@@ -119,19 +119,40 @@ function mapComponentToRust(
         },
       };
     case 'diode':
+    case 'zener_diode':
+    case 'tvs_diode': {
+      const bvRaw = p.bvV;
+      const bvVal =
+        bvRaw === null || bvRaw === undefined || bvRaw === ''
+          ? null
+          : Number(bvRaw);
+      const isTvsBi =
+        def.electrical.primitiveKind === 'tvs_diode' &&
+        String(p.polarityMode ?? 'bidirectional') === 'bidirectional';
       return {
         id: comp.instanceId,
         kind: {
-          type: 'diode',
+          type:
+            def.electrical.primitiveKind === 'zener_diode'
+              ? 'zener_diode'
+              : def.electrical.primitiveKind === 'tvs_diode'
+                ? 'tvs_diode'
+                : 'diode',
           params: {
             isA: Number(p.isA),
             n: Number(p.n),
             vtV: Number(p.vtV),
             rsOhms: Number(p.rsOhms),
             gMin: Number(p.gMin),
+            gLeakS: Number(p.gLeakS ?? 0),
+            bvV: bvVal,
+            ibvA: Number(p.ibvA ?? 1e-3),
+            nbv: Number(p.nbv ?? 1.0),
+            bidirectional: isTvsBi,
           },
         },
       };
+    }
     case 'led':
       return {
         id: comp.instanceId,

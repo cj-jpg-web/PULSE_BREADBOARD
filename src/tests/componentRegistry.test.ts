@@ -2,14 +2,16 @@ import { describe, expect, it } from 'vitest';
 import {
   CORE_M1_COMPONENTS,
   ComponentRegistry,
+  SEMICONDUCTORS_M2_COMPONENTS,
   createDefaultRegistry,
 } from '../platform/registry';
 
 describe('Universal Component Registry', () => {
-  it('registers all 13 M1 components cleanly with valid fidelity metadata', () => {
+  it('registers all 13 M1 and M2.1 components cleanly with valid fidelity metadata', () => {
     const reg = createDefaultRegistry();
     expect(CORE_M1_COMPONENTS).toHaveLength(13);
-    expect(reg.list()).toHaveLength(13);
+    expect(SEMICONDUCTORS_M2_COMPONENTS).toHaveLength(2);
+    expect(reg.list()).toHaveLength(15);
 
     for (const def of reg.list()) {
       expect(def.identity.productName.length).toBeGreaterThan(0);

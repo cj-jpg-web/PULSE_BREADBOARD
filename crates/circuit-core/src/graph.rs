@@ -157,6 +157,12 @@ pub enum ComponentKind {
     Led {
         params: DiodeModelParams,
     },
+    ZenerDiode {
+        params: DiodeModelParams,
+    },
+    TvsDiode {
+        params: DiodeModelParams,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -185,9 +191,10 @@ impl Component {
             | ComponentKind::Capacitor { .. }
             | ComponentKind::SpstSwitch { .. }
             | ComponentKind::PushButton { .. } => ModelFidelity::Ideal,
-            ComponentKind::Diode { .. } | ComponentKind::Led { .. } => {
-                ModelFidelity::NonlinearElectrical
-            }
+            ComponentKind::Diode { .. }
+            | ComponentKind::Led { .. }
+            | ComponentKind::ZenerDiode { .. }
+            | ComponentKind::TvsDiode { .. } => ModelFidelity::NonlinearElectrical,
         }
     }
 
@@ -202,7 +209,10 @@ impl Component {
             ComponentKind::VoltageSource { .. }
             | ComponentKind::CurrentSource { .. }
             | ComponentKind::Capacitor { .. } => vec!["pos", "neg"],
-            ComponentKind::Diode { .. } | ComponentKind::Led { .. } => vec!["anode", "cathode"],
+            ComponentKind::Diode { .. }
+            | ComponentKind::Led { .. }
+            | ComponentKind::ZenerDiode { .. }
+            | ComponentKind::TvsDiode { .. } => vec!["anode", "cathode"],
         }
     }
 }
@@ -308,6 +318,15 @@ impl UnionFind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiodeDeviceKind {
+    Standard,
+    Led,
+    Zener,
+    Tvs,
+}
+
 #[derive(Debug, Clone)]
 pub enum CompiledElement {
     Resistor {
@@ -367,7 +386,7 @@ pub enum CompiledElement {
         cathode: usize,
         internal_node: usize,
         params: DiodeModelParams,
-        is_led: bool,
+        device_kind: DiodeDeviceKind,
     },
     ResistiveWire {
         wire_id: String,
@@ -801,7 +820,26 @@ pub fn compile_graph(graph: &CircuitGraph, mode: CompilationMode) -> CompiledCir
                     is_push_button: true,
                 });
             }
-            ComponentKind::Diode { params } => {
+            ComponentKind::Diode { params }
+            | ComponentKind::Led { params }
+            | ComponentKind::ZenerDiode { params }
+            | ComponentKind::TvsDiode { params } => {
+                let device_kind = match &comp.kind {
+                    ComponentKind::Led { .. } => DiodeDeviceKind::Led,
+                    ComponentKind::ZenerDiode { .. } => DiodeDeviceKind::Zener,
+                    ComponentKind::TvsDiode { .. } => DiodeDeviceKind::Tvs,
+                    _ => DiodeDeviceKind::Standard,
+                };
+                if let Err(err_msg) = params.validate() {
+                    has_fatal_errors = true;
+                    diagnostics.push(Diagnostic {
+                        code: DiagnosticCode::SingularMatrix,
+                        severity: DiagnosticSeverity::Error,
+                        message: format!("Component '{}': {err_msg}", comp.id),
+                        component_id: Some(comp.id.clone()),
+                        node_id: None,
+                    });
+                }
                 let anode = terminal_nodes[&format!("{}:anode", comp.id)];
                 let cathode = terminal_nodes[&format!("{}:cathode", comp.id)];
                 let internal_node = next_node;
@@ -814,23 +852,7 @@ pub fn compile_graph(graph: &CircuitGraph, mode: CompilationMode) -> CompiledCir
                     cathode,
                     internal_node,
                     params: *params,
-                    is_led: false,
-                });
-            }
-            ComponentKind::Led { params } => {
-                let anode = terminal_nodes[&format!("{}:anode", comp.id)];
-                let cathode = terminal_nodes[&format!("{}:cathode", comp.id)];
-                let internal_node = next_node;
-                next_node += 1;
-                record_active_edge(&mut used_nodes, &mut active_adj, anode, internal_node);
-                record_active_edge(&mut used_nodes, &mut active_adj, internal_node, cathode);
-                elements.push(CompiledElement::Diode {
-                    component_id: comp.id.clone(),
-                    anode,
-                    cathode,
-                    internal_node,
-                    params: *params,
-                    is_led: true,
+                    device_kind,
                 });
             }
         }

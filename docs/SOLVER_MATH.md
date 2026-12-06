@@ -71,6 +71,41 @@ $$
 
 ---
 
+## 3.1 M2.1 Advanced Diode, Zener & TVS Extensions (`ModelFidelity::NonlinearElectrical`)
+
+All two-terminal diode family primitives (`Diode`, `Led`, `ZenerDiode`, `TvsDiode`) share a unified C¹-continuous constitutive junction kernel parameterized by `DiodeModelParams`:
+
+| Parameter | Rust Field | Units | Default | Physical Meaning / ngspice `.model D` Equivalent |
+| --- | --- | --- | --- | --- |
+| Saturation Current | `is_a` | A | `2.52e-9` | Forward Shockley scale current (`IS`) |
+| Forward Ideality | `n` | — | `1.752` | Forward emission coefficient (`N`) |
+| Thermal Voltage | `vt_v` | V | `0.02585` | Junction thermal potential $kT/q$ at $300\text{ K}$ |
+| Series Resistance | `rs_ohms` | $\Omega$ | `0.568` | Bulk / lead contact resistance (`RS`, explicit internal node) |
+| Conditioning Conductance | `g_min` | S | `1e-12` | Minimum diagonal Jacobian floor (`GMIN`) |
+| Reverse Leakage | `g_leak_s` | S | `0.0` | Parallel off-state/standby leakage conductance |
+| Breakdown Voltage | `bv_v` | V | `None` | Positive breakdown magnitude $B_v$ (`BV`) |
+| Breakdown Knee Current | `ibv_a` | A | `1e-3` | Current magnitude at nominal knee $V_j = \pm B_v$ (`IBV`) |
+| Breakdown Ideality | `nbv` | — | `1.0` | Reverse/clamping avalanche emission factor (`NBV`) |
+| Bidirectional Flag | `bidirectional` | bool | `false` | Enables symmetrical $\pm B_v$ clamping (bidirectional TVS) |
+
+### Junction Equations
+
+1. **Unidirectional (`bidirectional = false`)** — standard rectifier/signal diode (`Bv = 100 V`), LED, Zener diode (`Bv = 5.1 V`), and unidirectional TVS (`Bv = 16.7 V`):
+   $$I_d(V_j) = I_s\left(e^{\frac{V_j}{n V_t}} - 1\right) - I_{bv}\left(e^{\frac{-(V_j + B_v)}{n_{bv} V_t}} - e^{\frac{-B_v}{n_{bv} V_t}}\right) + (G_{\text{leak}} + G_{\min}) V_j$$
+   (the reverse breakdown term is omitted when $B_v = \text{None}$). Notice $I_d(0) = 0$ identically.
+2. **Bidirectional TVS (`bidirectional = true`, requires $B_v > 0$):**
+   $$I_d(V_j) = I_{bv}\left(e^{\frac{V_j - B_v}{n_{bv} V_t}} - e^{\frac{-B_v}{n_{bv} V_t}}\right) - I_{bv}\left(e^{\frac{-(V_j + B_v)}{n_{bv} V_t}} - e^{\frac{-B_v}{n_{bv} V_t}}\right) + (G_{\text{leak}} + G_{\min}) V_j$$
+   Strictly odd-symmetric ($I_d(-V_j) = -I_d(+V_j)$) with positive differential conductance $g_d > 0$ everywhere.
+3. **Two-Sided `DEVpnjlim` Damping & Overflow Clamping:**
+   - Exponents exceeding `DIODE_EXP_CLAMP_X = 60.0` transition smoothly with $C^1$ linear tangent continuation on both forward and breakdown branches.
+   - `limit_junction_voltage` applies SPICE logarithmic damping on both the forward diode knee ($V_j > V_{\text{crit}}$) and the shifted breakdown coordinates $u = \pm V_j - B_v$ whenever $|V_j| > B_v$.
+4. **Operating Regions:** Reports `cutoff`, `forward_conduction`, `reverse_breakdown`, `clamping_positive`, or `clamping_negative`.
+
+### M2.1 Limitations
+- Static/quasi-static $I$-$V$ curves only: reverse-recovery charge / depletion capacitance ($C_{j0}$), temperature-dependent $B_v(T)$ coefficients, and thermal $I^2 t$ / $P_{\max}$ permanent damage are deferred to M2.6.
+
+---
+
 ## 4. RC Transient Integration
 
 ### Initialization at $t = 0$

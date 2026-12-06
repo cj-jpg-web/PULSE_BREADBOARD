@@ -237,8 +237,10 @@ export const ComponentSvgRenderer: React.FC<ComponentSvgRendererProps> = ({
 
       case 'diode': {
         const span = 4 * PITCH_PX;
+        const dRegion =
+          operatingState?.kind === 'diode' ? (operatingState.region ?? 'cutoff') : 'cutoff';
         return (
-          <g>
+          <g data-diode-region={dRegion}>
             <line x1={0} y1={0} x2={span} y2={0} stroke="#64748b" strokeWidth={2.4} />
             <rect
               x={18}
@@ -261,6 +263,119 @@ export const ComponentSvgRenderer: React.FC<ComponentSvgRendererProps> = ({
               fontFamily="ui-monospace, monospace"
             >
               {instance.label ?? instance.instanceId} (1N4148)
+            </text>
+          </g>
+        );
+      }
+
+      case 'zener_diode': {
+        const span = 4 * PITCH_PX;
+        const bv = Number(p.bvV ?? 5.1);
+        const zState = operatingState?.kind === 'zener_diode' ? operatingState : null;
+        const region = zState?.region ?? 'cutoff';
+        const badgeText =
+          region === 'reverse_breakdown'
+            ? 'ZENER'
+            : region === 'forward_conduction'
+              ? 'FWD'
+              : 'OFF';
+        const badgeColor =
+          region === 'reverse_breakdown'
+            ? '#16a34a'
+            : region === 'forward_conduction'
+              ? '#0284c7'
+              : '#64748b';
+        return (
+          <g data-diode-region={region}>
+            <line x1={0} y1={0} x2={span} y2={0} stroke="#64748b" strokeWidth={2.4} />
+            <rect
+              x={18}
+              y={-8}
+              width={span - 36}
+              height={16}
+              rx={3}
+              fill="#7c2d12"
+              stroke={selected ? '#0284c7' : badgeColor}
+              strokeWidth={selected ? 2.4 : 1.5}
+            />
+            {/* Zener cathode band + angled Z-wing glyph */}
+            <rect x={span - 25} y={-8} width={5} height={16} fill="#fed7aa" />
+            <path
+              d={`M ${span / 2 - 5} -5 L ${span / 2 + 4} 0 L ${span / 2 - 5} 5`}
+              fill="#fb923c"
+            />
+            <path
+              d={`M ${span / 2 + 2} -6 L ${span / 2 + 4} -4 L ${span / 2 + 4} 4 L ${span / 2 + 6} 6`}
+              fill="none"
+              stroke="#fef3c7"
+              strokeWidth={1.4}
+            />
+            <text
+              x={span / 2}
+              y={-13}
+              textAnchor="middle"
+              fill="#0f172a"
+              fontSize="8.5"
+              fontWeight="700"
+              fontFamily="ui-monospace, monospace"
+            >
+              {instance.label ?? instance.instanceId} ({bv.toFixed(1)}V {badgeText})
+            </text>
+          </g>
+        );
+      }
+
+      case 'tvs_diode': {
+        const span = 4 * PITCH_PX;
+        const bv = Number(p.bvV ?? 16.7);
+        const bi = String(p.polarityMode ?? 'bidirectional') === 'bidirectional';
+        const tState = operatingState?.kind === 'tvs_diode' ? operatingState : null;
+        const region = tState?.region ?? 'cutoff';
+        const badgeText =
+          region === 'clamping_positive'
+            ? 'CLAMP+'
+            : region === 'clamping_negative' || region === 'reverse_breakdown'
+              ? 'CLAMP'
+              : region === 'forward_conduction'
+                ? 'FWD'
+                : 'STBY';
+        const strokeClr = tState?.clamping ? '#dc2626' : '#0f172a';
+        return (
+          <g data-diode-region={region} data-tvs-clamping={tState?.clamping ? 'true' : 'false'}>
+            <line x1={0} y1={0} x2={span} y2={0} stroke="#64748b" strokeWidth={2.4} />
+            <rect
+              x={16}
+              y={-9}
+              width={span - 32}
+              height={18}
+              rx={3}
+              fill={tState?.clamping ? '#450a0a' : '#0f172a'}
+              stroke={selected ? '#0284c7' : strokeClr}
+              strokeWidth={selected ? 2.4 : 1.6}
+            />
+            <rect x={span - 23} y={-9} width={4.5} height={18} fill="#38bdf8" />
+            {bi && <rect x={18.5} y={-9} width={4.5} height={18} fill="#38bdf8" />}
+            <text
+              x={span / 2}
+              y={3}
+              textAnchor="middle"
+              fill="#f8fafc"
+              fontSize="7.5"
+              fontWeight="800"
+              fontFamily="ui-monospace, monospace"
+            >
+              TVS {bi ? 'BI' : 'UNI'}
+            </text>
+            <text
+              x={span / 2}
+              y={-13}
+              textAnchor="middle"
+              fill={tState?.clamping ? '#dc2626' : '#0f172a'}
+              fontSize="8.5"
+              fontWeight="700"
+              fontFamily="ui-monospace, monospace"
+            >
+              {instance.label ?? instance.instanceId} ({bv.toFixed(1)}V {badgeText})
             </text>
           </g>
         );

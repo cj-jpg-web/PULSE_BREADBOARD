@@ -442,7 +442,7 @@ mod tests {
         let info_str = engine_info_json();
         let info: serde_json::Value = serde_json::from_str(&info_str).unwrap();
         assert_eq!(info["engineName"], "pulse-circuit-core");
-        assert_eq!(info["stage"], "m1.5-instruments-viz");
+        assert_eq!(info["stage"], "m2.1-advanced-diodes");
         assert_eq!(info["mnaSolverReady"], true);
         assert_eq!(info["schemaVersion"], 1);
 

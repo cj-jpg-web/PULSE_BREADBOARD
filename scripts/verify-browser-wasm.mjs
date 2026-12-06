@@ -81,7 +81,7 @@ async function main() {
       // 1. WASM initialization inside Worker (INIT)
       const initInfo = await bridge.init();
       assert(initInfo.engineName === 'pulse-circuit-core', 'engineName mismatch');
-      assert(initInfo.stage === 'm1.5-instruments-viz', `unexpected stage ${initInfo.stage}`);
+      assert(initInfo.stage === 'm2.1-advanced-diodes', `unexpected stage ${initInfo.stage}`);
       assert(initInfo.mnaSolverReady === true, 'mnaSolverReady must be true');
 
       // 2. DC voltage-divider calculation (10V, 1k, 2k -> 6.666667V, 3.333333mA)

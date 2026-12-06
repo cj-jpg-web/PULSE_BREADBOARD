@@ -1,5 +1,10 @@
-use crate::diode::{evaluate_junction, limit_junction_voltage};
-use crate::graph::{compile_graph, CircuitGraph, CompilationMode, CompiledCircuit, CompiledElement};
+use crate::diode::{
+    classify_diode_region, evaluate_junction, limit_junction_voltage, DiodeOperatingRegion,
+};
+use crate::graph::{
+    compile_graph, CircuitGraph, CompilationMode, CompiledCircuit, CompiledElement,
+    DiodeDeviceKind,
+};
 use crate::linalg::{max_residual, solve_linear_system};
 use crate::types::{Diagnostic, DiagnosticCode, DiagnosticSeverity};
 use serde::{Deserialize, Serialize};
@@ -48,6 +53,7 @@ pub enum ComponentOperatingState {
         junction_voltage_v: f64,
         current_a: f64,
         conducting: bool,
+        region: DiodeOperatingRegion,
         power_w: f64,
     },
     Led {
@@ -55,6 +61,24 @@ pub enum ComponentOperatingState {
         junction_voltage_v: f64,
         current_a: f64,
         conducting: bool,
+        region: DiodeOperatingRegion,
+        power_w: f64,
+    },
+    ZenerDiode {
+        voltage_v: f64,
+        junction_voltage_v: f64,
+        current_a: f64,
+        conducting: bool,
+        region: DiodeOperatingRegion,
+        power_w: f64,
+    },
+    TvsDiode {
+        voltage_v: f64,
+        junction_voltage_v: f64,
+        current_a: f64,
+        conducting: bool,
+        clamping: bool,
+        region: DiodeOperatingRegion,
         power_w: f64,
     },
     Switch {
@@ -678,7 +702,7 @@ pub(crate) fn extract_results(
                 cathode,
                 internal_node,
                 params,
-                is_led,
+                device_kind,
             } => {
                 let dv = v(*anode) - v(*cathode);
                 let j_pos = if params.rs_ohms > 0.0 {
@@ -692,25 +716,54 @@ pub(crate) fn extract_results(
                 } else {
                     evaluate_junction(params, vj).current_a
                 };
-                let conducting = i > 1e-6;
+                let region = classify_diode_region(params, vj, i);
+                let clamping = matches!(
+                    region,
+                    DiodeOperatingRegion::ReverseBreakdown
+                        | DiodeOperatingRegion::ClampingPositive
+                        | DiodeOperatingRegion::ClampingNegative
+                );
+                let conducting = match device_kind {
+                    DiodeDeviceKind::Zener | DiodeDeviceKind::Tvs => i.abs() > 1e-6,
+                    DiodeDeviceKind::Standard => i > 1e-6 || clamping,
+                    DiodeDeviceKind::Led => i > 1e-6,
+                };
                 let power_w = dv * i;
                 branch_currents.insert(component_id.clone(), i);
-                let state = if *is_led {
-                    ComponentOperatingState::Led {
+                let state = match device_kind {
+                    DiodeDeviceKind::Led => ComponentOperatingState::Led {
                         voltage_v: dv,
                         junction_voltage_v: vj,
                         current_a: i,
                         conducting,
+                        region,
                         power_w,
-                    }
-                } else {
-                    ComponentOperatingState::Diode {
+                    },
+                    DiodeDeviceKind::Zener => ComponentOperatingState::ZenerDiode {
                         voltage_v: dv,
                         junction_voltage_v: vj,
                         current_a: i,
                         conducting,
+                        region,
                         power_w,
-                    }
+                    },
+                    DiodeDeviceKind::Tvs => ComponentOperatingState::TvsDiode {
+                        voltage_v: dv,
+                        junction_voltage_v: vj,
+                        current_a: i,
+                        conducting,
+                        clamping,
+                        region,
+                        power_w,
+                    },
+                    DiodeDeviceKind::Standard => ComponentOperatingState::Diode {
+                        voltage_v: dv,
+                        junction_voltage_v: vj,
+                        current_a: i,
+                        conducting,
+                        region,
+                        power_w,
+                    },
                 };
                 component_states.insert(component_id.clone(), state);
             }

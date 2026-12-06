@@ -422,6 +422,14 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
               {'power_w' in opState && (
                 <div>P = {(opState.power_w * 1000).toFixed(2)} mW</div>
               )}
+              {'region' in opState && opState.region && (
+                <div data-testid="inspector-diode-region">
+                  Region: {opState.region}
+                </div>
+              )}
+              {'clamping' in opState && (
+                <div>Clamping: {opState.clamping ? 'ACTIVE' : 'Standby'}</div>
+              )}
             </div>
           </div>
         )}

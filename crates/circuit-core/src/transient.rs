@@ -527,22 +527,19 @@ impl TransientSession {
                 force_reinit_cap = true;
             }
             (
-                ComponentKind::Diode { params } | ComponentKind::Led { params },
+                ComponentKind::Diode { params }
+                | ComponentKind::Led { params }
+                | ComponentKind::ZenerDiode { params }
+                | ComponentKind::TvsDiode { params },
                 ParameterUpdate::DiodeParams { params: next_params },
             ) => {
-                if !next_params.is_a.is_finite()
-                    || next_params.is_a <= 0.0
-                    || !next_params.n.is_finite()
-                    || next_params.n <= 0.0
-                    || !next_params.vt_v.is_finite()
-                    || next_params.vt_v <= 0.0
-                    || !next_params.rs_ohms.is_finite()
-                    || next_params.rs_ohms < 0.0
-                {
+                if let Err(err_msg) = next_params.validate() {
                     return Err(vec![Diagnostic {
                         code: DiagnosticCode::SingularMatrix,
                         severity: DiagnosticSeverity::Error,
-                        message: format!("Invalid diode/LED model parameters for '{component_id}'."),
+                        message: format!(
+                            "Invalid semiconductor parameters for '{component_id}': {err_msg}"
+                        ),
                         component_id: Some(component_id.to_string()),
                         node_id: None,
                     }]);
@@ -657,7 +654,10 @@ impl TransientSession {
         for comp in &next_graph.components {
             if matches!(
                 comp.kind,
-                ComponentKind::Diode { .. } | ComponentKind::Led { .. }
+                ComponentKind::Diode { .. }
+                    | ComponentKind::Led { .. }
+                    | ComponentKind::ZenerDiode { .. }
+                    | ComponentKind::TvsDiode { .. }
             ) {
                 if let Some(&vj) = self.diode_vj.get(&comp.id) {
                     retained_diodes.insert(comp.id.clone(), vj);

@@ -82,7 +82,16 @@ export const MultimeterPanel: React.FC<MultimeterPanelProps> = ({
       const st = operatingStates[c.instanceId];
       let currentA: number | undefined;
       if (st) {
-        if (st.kind === 'resistor' || st.kind === 'led' || st.kind === 'diode' || st.kind === 'capacitor' || st.kind === 'switch' || st.kind === 'push_button') {
+        if (
+          st.kind === 'resistor' ||
+          st.kind === 'led' ||
+          st.kind === 'diode' ||
+          st.kind === 'zener_diode' ||
+          st.kind === 'tvs_diode' ||
+          st.kind === 'capacitor' ||
+          st.kind === 'switch' ||
+          st.kind === 'push_button'
+        ) {
           currentA = st.current_a;
         } else if (st.kind === 'voltage_source') {
           currentA = st.delivered_current_a;
