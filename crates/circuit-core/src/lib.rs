@@ -1,14 +1,24 @@
+pub mod bjt;
 pub mod diode;
 pub mod graph;
 pub mod linalg;
 pub mod mna;
+pub mod mosfet;
 pub mod multimeter;
 pub mod transient;
 pub mod types;
 
+pub use bjt::{
+    classify_bjt_region, evaluate_bjt, limit_bjt_voltages, BjtEvaluation, BjtModelParams,
+    BjtOperatingRegion, BjtPolarity,
+};
 pub use diode::{
     classify_diode_region, evaluate_junction, limit_junction_voltage, DiodeEvaluation,
     DiodeModelParams, DiodeOperatingRegion,
+};
+pub use mosfet::{
+    evaluate_mosfet_channel, limit_mosfet_vgs, MosfetChannelEval, MosfetModelParams,
+    MosfetOperatingRegion, MosfetPolarity,
 };
 pub use graph::{
     breadboard_internal_group, breadboard_internal_group_for_profile, compile_graph,
@@ -37,10 +47,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn engine_status_reports_m2_1_advanced_diodes() {
+    fn engine_status_reports_m2_2_bjt_mosfet() {
         let status = engine_status();
         assert_eq!(status.engine_name, "pulse-circuit-core");
-        assert_eq!(status.stage, "m2.1-advanced-diodes");
+        assert_eq!(status.stage, "m2.2-bjt-mosfet");
         assert_eq!(status.schema_version, PROJECT_SCHEMA_VERSION);
         assert!(status.mna_solver_ready);
         assert_eq!(status.supported_measurement_modes.len(), 4);

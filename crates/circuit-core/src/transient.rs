@@ -1,10 +1,13 @@
+use crate::bjt::BjtModelParams;
 use crate::diode::DiodeModelParams;
 use crate::graph::{
     compile_graph, CircuitGraph, CompilationMode, CompiledCircuit, CompiledElement, ComponentKind,
 };
 use crate::mna::{
-    extract_results, solve_compiled, CapacitorCompanion, ComponentOperatingState, SolverConfig,
+    extract_results, solve_compiled, CapacitorCompanion, ComponentOperatingState,
+    NonlinearSeedState, SolverConfig,
 };
+use crate::mosfet::MosfetModelParams;
 use crate::types::{Diagnostic, DiagnosticCode, DiagnosticSeverity};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -66,6 +69,8 @@ pub enum ParameterUpdate {
     CapacitorCapacitance { capacitance_f: f64 },
     CapacitorInitialVoltage { initial_voltage_v: f64 },
     DiodeParams { params: DiodeModelParams },
+    BjtParams { params: BjtModelParams },
+    MosfetParams { params: MosfetModelParams },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,7 +121,7 @@ pub struct TransientSession {
     time_s: f64,
     capacitor_states: BTreeMap<String, CapacitorState>,
     capacitor_signatures: BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>,
-    diode_vj: BTreeMap<String, f64>,
+    nonlinear_seeds: NonlinearSeedState,
     initial_sample: Option<TransientSample>,
     last_sample: Option<TransientSample>,
     init_diagnostics: Vec<Diagnostic>,
@@ -151,14 +156,14 @@ fn solve_clamped_operating_point(
     graph: &CircuitGraph,
     compiled_step: &CompiledCircuit,
     clamped_voltages: &BTreeMap<String, f64>,
-    seed_diode_vj: Option<&BTreeMap<String, f64>>,
+    seeds: Option<&NonlinearSeedState>,
     time_s: f64,
     solver: &SolverConfig,
 ) -> Result<
     (
         TransientSample,
         BTreeMap<String, CapacitorState>,
-        BTreeMap<String, f64>,
+        NonlinearSeedState,
         Vec<Diagnostic>,
     ),
     Vec<Diagnostic>,
@@ -190,7 +195,7 @@ fn solve_clamped_operating_point(
 
     let compiled_init = compile_graph(&clamp_graph, CompilationMode::TransientInitClamp);
     let empty_caps = BTreeMap::new();
-    let init_step = solve_compiled(&compiled_init, &empty_caps, seed_diode_vj, solver);
+    let init_step = solve_compiled(&compiled_init, &empty_caps, seeds, solver);
 
     if !init_step.converged {
         return Err(init_step.diagnostics);
@@ -263,7 +268,11 @@ fn solve_clamped_operating_point(
     Ok((
         sample,
         capacitor_states,
-        init_step.diode_junction_voltages,
+        NonlinearSeedState {
+            diodes: init_step.diode_junction_voltages,
+            bjts: init_step.bjt_junction_voltages,
+            mosfets: init_step.mosfet_states,
+        },
         init_step.diagnostics,
     ))
 }
@@ -293,7 +302,7 @@ impl TransientSession {
             0.0,
             &solver,
         ) {
-            Ok((sample, capacitor_states, diode_vj, diagnostics)) => Self {
+            Ok((sample, capacitor_states, nonlinear_seeds, diagnostics)) => Self {
                 graph: graph.clone(),
                 compiled_step,
                 method,
@@ -301,7 +310,7 @@ impl TransientSession {
                 time_s: 0.0,
                 capacitor_states,
                 capacitor_signatures,
-                diode_vj,
+                nonlinear_seeds,
                 initial_sample: Some(sample.clone()),
                 last_sample: Some(sample),
                 init_diagnostics: diagnostics,
@@ -315,7 +324,7 @@ impl TransientSession {
                 time_s: 0.0,
                 capacitor_states: BTreeMap::new(),
                 capacitor_signatures,
-                diode_vj: BTreeMap::new(),
+                nonlinear_seeds: NonlinearSeedState::default(),
                 initial_sample: None,
                 last_sample: None,
                 init_diagnostics: diagnostics,
@@ -546,6 +555,40 @@ impl TransientSession {
                 }
                 *params = next_params;
             }
+            (
+                ComponentKind::Bjt { params },
+                ParameterUpdate::BjtParams { params: next_params },
+            ) => {
+                if let Err(err_msg) = next_params.validate() {
+                    return Err(vec![Diagnostic {
+                        code: DiagnosticCode::SingularMatrix,
+                        severity: DiagnosticSeverity::Error,
+                        message: format!(
+                            "Invalid BJT parameters for '{component_id}': {err_msg}"
+                        ),
+                        component_id: Some(component_id.to_string()),
+                        node_id: None,
+                    }]);
+                }
+                *params = next_params;
+            }
+            (
+                ComponentKind::Mosfet { params },
+                ParameterUpdate::MosfetParams { params: next_params },
+            ) => {
+                if let Err(err_msg) = next_params.validate() {
+                    return Err(vec![Diagnostic {
+                        code: DiagnosticCode::SingularMatrix,
+                        severity: DiagnosticSeverity::Error,
+                        message: format!(
+                            "Invalid MOSFET parameters for '{component_id}': {err_msg}"
+                        ),
+                        component_id: Some(component_id.to_string()),
+                        node_id: None,
+                    }]);
+                }
+                *params = next_params;
+            }
             _ => {
                 return Err(vec![Diagnostic {
                     code: DiagnosticCode::DisconnectedComponent,
@@ -650,26 +693,36 @@ impl TransientSession {
             }
         }
 
-        let mut retained_diodes = BTreeMap::new();
+        let mut retained_seeds = NonlinearSeedState::default();
         for comp in &next_graph.components {
-            if matches!(
-                comp.kind,
+            match comp.kind {
                 ComponentKind::Diode { .. }
-                    | ComponentKind::Led { .. }
-                    | ComponentKind::ZenerDiode { .. }
-                    | ComponentKind::TvsDiode { .. }
-            ) {
-                if let Some(&vj) = self.diode_vj.get(&comp.id) {
-                    retained_diodes.insert(comp.id.clone(), vj);
+                | ComponentKind::Led { .. }
+                | ComponentKind::ZenerDiode { .. }
+                | ComponentKind::TvsDiode { .. } => {
+                    if let Some(&vj) = self.nonlinear_seeds.diodes.get(&comp.id) {
+                        retained_seeds.diodes.insert(comp.id.clone(), vj);
+                    }
                 }
+                ComponentKind::Bjt { .. } => {
+                    if let Some(&pair) = self.nonlinear_seeds.bjts.get(&comp.id) {
+                        retained_seeds.bjts.insert(comp.id.clone(), pair);
+                    }
+                }
+                ComponentKind::Mosfet { .. } => {
+                    if let Some(&arr) = self.nonlinear_seeds.mosfets.get(&comp.id) {
+                        retained_seeds.mosfets.insert(comp.id.clone(), arr);
+                    }
+                }
+                _ => {}
             }
         }
 
-        let (sample, new_cap_states, new_diode_vj, diagnostics) = solve_clamped_operating_point(
+        let (sample, new_cap_states, new_seeds, diagnostics) = solve_clamped_operating_point(
             &next_graph,
             &next_compiled_step,
             &cap_clamps,
-            Some(&retained_diodes),
+            Some(&retained_seeds),
             self.time_s,
             &self.solver,
         )?;
@@ -678,7 +731,7 @@ impl TransientSession {
         self.compiled_step = next_compiled_step;
         self.capacitor_states = new_cap_states;
         self.capacitor_signatures = next_sigs;
-        self.diode_vj = new_diode_vj;
+        self.nonlinear_seeds = new_seeds;
         self.last_sample = Some(sample.clone());
         self.init_diagnostics = diagnostics.clone();
 
@@ -751,7 +804,7 @@ impl TransientSession {
         let step_out = solve_compiled(
             &self.compiled_step,
             &companions,
-            Some(&self.diode_vj),
+            Some(&self.nonlinear_seeds),
             &self.solver,
         );
 
@@ -787,7 +840,11 @@ impl TransientSession {
             }
         }
 
-        self.diode_vj = step_out.diode_junction_voltages;
+        self.nonlinear_seeds = NonlinearSeedState {
+            diodes: step_out.diode_junction_voltages,
+            bjts: step_out.bjt_junction_voltages,
+            mosfets: step_out.mosfet_states,
+        };
         self.time_s += dt_s;
 
         let sample = TransientSample {

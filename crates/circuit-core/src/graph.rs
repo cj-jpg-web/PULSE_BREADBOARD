@@ -1,4 +1,6 @@
+use crate::bjt::BjtModelParams;
 use crate::diode::DiodeModelParams;
+use crate::mosfet::MosfetModelParams;
 use crate::types::{Diagnostic, DiagnosticCode, DiagnosticSeverity, ModelFidelity};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -163,6 +165,12 @@ pub enum ComponentKind {
     TvsDiode {
         params: DiodeModelParams,
     },
+    Bjt {
+        params: BjtModelParams,
+    },
+    Mosfet {
+        params: MosfetModelParams,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -194,7 +202,9 @@ impl Component {
             ComponentKind::Diode { .. }
             | ComponentKind::Led { .. }
             | ComponentKind::ZenerDiode { .. }
-            | ComponentKind::TvsDiode { .. } => ModelFidelity::NonlinearElectrical,
+            | ComponentKind::TvsDiode { .. }
+            | ComponentKind::Bjt { .. }
+            | ComponentKind::Mosfet { .. } => ModelFidelity::NonlinearElectrical,
         }
     }
 
@@ -213,6 +223,14 @@ impl Component {
             | ComponentKind::Led { .. }
             | ComponentKind::ZenerDiode { .. }
             | ComponentKind::TvsDiode { .. } => vec!["anode", "cathode"],
+            ComponentKind::Bjt { .. } => vec!["collector", "base", "emitter"],
+            ComponentKind::Mosfet { params } => {
+                if params.body_tied_to_source {
+                    vec!["gate", "drain", "source"]
+                } else {
+                    vec!["gate", "drain", "source", "body"]
+                }
+            }
         }
     }
 }
@@ -387,6 +405,27 @@ pub enum CompiledElement {
         internal_node: usize,
         params: DiodeModelParams,
         device_kind: DiodeDeviceKind,
+    },
+    Bjt {
+        component_id: String,
+        c: usize,
+        b: usize,
+        e: usize,
+        c_int: usize,
+        b_int: usize,
+        e_int: usize,
+        params: BjtModelParams,
+    },
+    Mosfet {
+        component_id: String,
+        g: usize,
+        d: usize,
+        s: usize,
+        body: usize,
+        d_int: usize,
+        s_int: usize,
+        bd_int: usize,
+        params: MosfetModelParams,
     },
     ResistiveWire {
         wire_id: String,
@@ -853,6 +892,134 @@ pub fn compile_graph(graph: &CircuitGraph, mode: CompilationMode) -> CompiledCir
                     internal_node,
                     params: *params,
                     device_kind,
+                });
+            }
+            ComponentKind::Bjt { params } => {
+                if let Err(err_msg) = params.validate() {
+                    has_fatal_errors = true;
+                    diagnostics.push(Diagnostic {
+                        code: DiagnosticCode::SingularMatrix,
+                        severity: DiagnosticSeverity::Error,
+                        message: format!("Component '{}': {err_msg}", comp.id),
+                        component_id: Some(comp.id.clone()),
+                        node_id: None,
+                    });
+                }
+                let c = terminal_nodes[&format!("{}:collector", comp.id)];
+                let b = terminal_nodes[&format!("{}:base", comp.id)];
+                let e = terminal_nodes[&format!("{}:emitter", comp.id)];
+
+                let c_int = if params.rc_ohms > 0.0 {
+                    let n = next_node;
+                    next_node += 1;
+                    record_active_edge(&mut used_nodes, &mut active_adj, c, n);
+                    n
+                } else {
+                    c
+                };
+                let b_int = if params.rb_ohms > 0.0 {
+                    let n = next_node;
+                    next_node += 1;
+                    record_active_edge(&mut used_nodes, &mut active_adj, b, n);
+                    n
+                } else {
+                    b
+                };
+                let e_int = if params.re_ohms > 0.0 {
+                    let n = next_node;
+                    next_node += 1;
+                    record_active_edge(&mut used_nodes, &mut active_adj, e, n);
+                    n
+                } else {
+                    e
+                };
+
+                record_active_edge(&mut used_nodes, &mut active_adj, c_int, b_int);
+                record_active_edge(&mut used_nodes, &mut active_adj, b_int, e_int);
+                record_active_edge(&mut used_nodes, &mut active_adj, c_int, e_int);
+
+                elements.push(CompiledElement::Bjt {
+                    component_id: comp.id.clone(),
+                    c,
+                    b,
+                    e,
+                    c_int,
+                    b_int,
+                    e_int,
+                    params: *params,
+                });
+            }
+            ComponentKind::Mosfet { params } => {
+                if let Err(err_msg) = params.validate() {
+                    has_fatal_errors = true;
+                    diagnostics.push(Diagnostic {
+                        code: DiagnosticCode::SingularMatrix,
+                        severity: DiagnosticSeverity::Error,
+                        message: format!("Component '{}': {err_msg}", comp.id),
+                        component_id: Some(comp.id.clone()),
+                        node_id: None,
+                    });
+                }
+                let g = terminal_nodes[&format!("{}:gate", comp.id)];
+                let d = terminal_nodes[&format!("{}:drain", comp.id)];
+                let s = terminal_nodes[&format!("{}:source", comp.id)];
+                let body = if params.body_tied_to_source {
+                    s
+                } else {
+                    terminal_nodes[&format!("{}:body", comp.id)]
+                };
+
+                let d_int = if params.rd_ohms > 0.0 {
+                    let n = next_node;
+                    next_node += 1;
+                    record_active_edge(&mut used_nodes, &mut active_adj, d, n);
+                    n
+                } else {
+                    d
+                };
+                let s_int = if params.rs_ohms > 0.0 {
+                    let n = next_node;
+                    next_node += 1;
+                    record_active_edge(&mut used_nodes, &mut active_adj, s, n);
+                    n
+                } else {
+                    s
+                };
+                let bd_int = if params.body_diode.rs_ohms > 0.0 {
+                    let n = next_node;
+                    next_node += 1;
+                    used_nodes.insert(n);
+                    n
+                } else {
+                    // Fallback unused node sentinel; only stamped when body_diode.rs_ohms > 0
+                    match params.polarity {
+                        crate::mosfet::MosfetPolarity::Nmos => body,
+                        crate::mosfet::MosfetPolarity::Pmos => d_int,
+                    }
+                };
+
+                used_nodes.insert(g);
+                record_active_edge(&mut used_nodes, &mut active_adj, d_int, s_int);
+                record_active_edge(&mut used_nodes, &mut active_adj, body, d_int);
+                record_active_edge(&mut used_nodes, &mut active_adj, body, s_int);
+                if params.body_diode.rs_ohms > 0.0 {
+                    record_active_edge(&mut used_nodes, &mut active_adj, body, bd_int);
+                    record_active_edge(&mut used_nodes, &mut active_adj, bd_int, d_int);
+                }
+                if params.g_gate_leak_s > 1e-9 {
+                    record_active_edge(&mut used_nodes, &mut active_adj, g, body);
+                }
+
+                elements.push(CompiledElement::Mosfet {
+                    component_id: comp.id.clone(),
+                    g,
+                    d,
+                    s,
+                    body,
+                    d_int,
+                    s_int,
+                    bd_int,
+                    params: *params,
                 });
             }
         }

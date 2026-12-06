@@ -34,6 +34,42 @@ export interface DiodeModelParamsInput {
   bidirectional?: boolean;
 }
 
+export type BjtPolarity = 'npn' | 'pnp';
+export type BjtOperatingRegion = 'cutoff' | 'forward_active' | 'reverse_active' | 'saturation';
+
+export interface BjtModelParamsInput {
+  polarity: BjtPolarity;
+  isA: number;
+  betaF: number;
+  betaR: number;
+  nf?: number;
+  nr?: number;
+  vtV?: number;
+  rcOhms?: number;
+  rbOhms?: number;
+  reOhms?: number;
+  gLeakS?: number;
+  gMin?: number;
+}
+
+export type MosfetPolarity = 'nmos' | 'pmos';
+export type MosfetOperatingRegion = 'cutoff' | 'triode' | 'saturation';
+
+export interface MosfetModelParamsInput {
+  polarity: MosfetPolarity;
+  vthV: number;
+  kpAPerV2: number;
+  lambdaPerV?: number;
+  gammaVSqrt?: number;
+  phiV?: number;
+  rdOhms?: number;
+  rsOhms?: number;
+  gGateLeakS?: number;
+  gMin?: number;
+  bodyTiedToSource?: boolean;
+  bodyDiode?: DiodeModelParamsInput;
+}
+
 export type ComponentKindInput =
   | { type: 'ground' }
   | { type: 'breadboard'; kind: 'bb400' | 'bb830'; profile?: BreadboardProfileInput }
@@ -56,7 +92,9 @@ export type ComponentKindInput =
   | { type: 'diode'; params: DiodeModelParamsInput }
   | { type: 'led'; params: DiodeModelParamsInput }
   | { type: 'zener_diode'; params: DiodeModelParamsInput }
-  | { type: 'tvs_diode'; params: DiodeModelParamsInput };
+  | { type: 'tvs_diode'; params: DiodeModelParamsInput }
+  | { type: 'bjt'; params: BjtModelParamsInput }
+  | { type: 'mosfet'; params: MosfetModelParamsInput };
 
 export interface CircuitComponentInput {
   id: string;
@@ -96,7 +134,9 @@ export type ParameterUpdateInput =
   | { kind: 'current_source'; current_a: number }
   | { kind: 'capacitor_capacitance'; capacitance_f: number }
   | { kind: 'capacitor_initial_voltage'; initial_voltage_v: number }
-  | { kind: 'diode_params'; params: DiodeModelParamsInput };
+  | { kind: 'diode_params'; params: DiodeModelParamsInput }
+  | { kind: 'bjt_params'; params: BjtModelParamsInput }
+  | { kind: 'mosfet_params'; params: MosfetModelParamsInput };
 
 export interface SolverDiagnostic {
   code: DiagnosticCode;
@@ -145,6 +185,34 @@ export type ComponentOperatingStateData =
       conducting: boolean;
       clamping: boolean;
       region: DiodeOperatingRegion;
+      power_w: number;
+    }
+  | {
+      kind: 'bjt';
+      polarity: BjtPolarity;
+      vbe_v: number;
+      vbc_v: number;
+      vce_v: number;
+      ic_a: number;
+      ib_a: number;
+      ie_a: number;
+      region: BjtOperatingRegion;
+      power_w: number;
+    }
+  | {
+      kind: 'mosfet';
+      polarity: MosfetPolarity;
+      vgs_v: number;
+      vds_v: number;
+      vbs_v: number;
+      id_a: number;
+      ig_a: number;
+      is_a: number;
+      ib_a: number;
+      body_diode_current_a: number;
+      gm_s: number;
+      gds_s: number;
+      region: MosfetOperatingRegion;
       power_w: number;
     }
   | { kind: 'switch'; closed: boolean; current_a: number }

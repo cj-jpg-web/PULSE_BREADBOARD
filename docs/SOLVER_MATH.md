@@ -106,6 +106,36 @@ All two-terminal diode family primitives (`Diode`, `Led`, `ZenerDiode`, `TvsDiod
 
 ---
 
+## 3.2 M2.2 Ebers-Moll BJT Model (`ModelFidelity::NonlinearElectrical`)
+
+Both `npn_bjt` ($s = +1$) and `pnp_bjt` ($s = -1$) implement the coupled 3-terminal transport Ebers-Moll model with optional ohmic terminal resistances $R_C, R_B, R_E$ (each introducing an explicit internal node when $> 0$).
+
+- **Internal Junction Potentials:** $v_{be} = s(V_{b'} - V_{e'})$, $v_{bc} = s(V_{b'} - V_{c'})$.
+- **Transport Diode Currents:** $I_f(v_{be})$ and $I_r(v_{bc})$ use the same overflow-clamped $C^1$ Shockley evaluation (`DIODE_EXP_CLAMP_X = 60.0`) with independent two-sided `DEVpnjlim` step damping.
+- **Exact KCL-Conserving Terminal Currents Entering `[C', B', E']`:**
+  $$i_C = s\left[ I_f - I_r\left(1 + \frac{1}{\beta_R}\right)\right] + G_p(V_{c'}-V_{b'}) + G_{\min}(V_{c'}-V_{e'})$$
+  $$i_B = s\left[ \frac{I_f}{\beta_F} + \frac{I_r}{\beta_R}\right] + G_p(V_{b'}-V_{e'}) + G_p(V_{b'}-V_{c'})$$
+  $$i_E = s\left[ -I_f\left(1 + \frac{1}{\beta_F}\right) + I_r\right] + G_p(V_{e'}-V_{b'}) + G_{\min}(V_{e'}-V_{c'})$$
+  Because the nonlinear, leakage ($G_p = G_{\text{leak}} + G_{\min}$), and $G_{\min}$ coefficients cancel algebraically, $i_C + i_B + i_E \equiv 0$ holds to machine precision at every iterate, and the $3\times 3$ Jacobian matrix rows and columns each sum identically to zero.
+- **Operating Regions:** `cutoff`, `forward_active`, `reverse_active`, `saturation` derived directly from active junction currents $(I_f, I_r)$ and potentials.
+
+---
+
+## 3.3 M2.2 Shichman-Hodges Level-1 MOSFET + Intrinsic Body Diode (`ModelFidelity::NonlinearElectrical`)
+
+Both `nmos` ($s = +1$) and `pmos` ($s = -1$) combine a 4-terminal Shichman-Hodges Level-1 channel (`d_int`, `s_int`, `g`, `body`) with optional ohmic $R_D, R_S$, gate oxide leakage conductance $G_{\text{gate}} + G_{\min}$, and an intrinsic PN body diode across (`body`, `d_int`) for NMOS or (`d_int`, `body`) for PMOS. Three-terminal discrete devices tie `body` internally to `source`.
+
+- **Operating Regions (normalized $v_{gs}, v_{ds} \ge 0$, effective $V_{th,\text{eff}}$):**
+  - **Cutoff ($v_{gs} \le V_{th,\text{eff}}$):** $I_{\text{ch}} = G_{\min} v_{ds}$.
+  - **Triode / Linear ($0 < v_{ds} < v_{ov}$):** $I_{\text{ch}} = K\left(v_{ov} v_{ds} - \frac{1}{2}v_{ds}^2\right)(1 + \lambda v_{ds}) + G_{\min} v_{ds}$.
+  - **Saturation / Active Current-Source ($v_{ds} \ge v_{ov} > 0$):** $I_{\text{ch}} = \frac{1}{2}K v_{ov}^2(1 + \lambda v_{ds}) + G_{\min} v_{ds}$. *(Note: MOSFET `saturation` is the constant-current pinch-off region, opposite in meaning to BJT `saturation`!)*
+- Both value and partial derivatives $(g_m, g_{ds}, g_{mb})$ are $C^1$-continuous across $v_{ds} = v_{ov}$ and smoothly invert across $v_{ds} = 0$.
+
+### M2.2 Limitations
+- Compact Level-1 / Ebers-Moll DC+quasi-static curves only: Early voltage ($V_{AF}$), high-injection ($I_{KF}$), subthreshold exponential tail, velocity saturation, $C_{gs}/C_{gd}/C_{je}/C_{jc}$ depletion/Miller capacitances, storage time $\tau_F$, and thermal/SOA limits are omitted (thermal/rating damage models arrive in M2.6).
+
+---
+
 ## 4. RC Transient Integration
 
 ### Initialization at $t = 0$

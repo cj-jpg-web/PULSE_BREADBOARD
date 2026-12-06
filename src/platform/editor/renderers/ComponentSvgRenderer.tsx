@@ -381,6 +381,157 @@ export const ComponentSvgRenderer: React.FC<ComponentSvgRendererProps> = ({
         );
       }
 
+      case 'npn_bjt':
+      case 'pnp_bjt': {
+        const isPnp = rendererId === 'pnp_bjt';
+        const span = 2 * PITCH_PX;
+        const bjtSt = operatingState?.kind === 'bjt' ? operatingState : null;
+        const reg = bjtSt?.region ?? 'cutoff';
+        const regBadge =
+          reg === 'forward_active'
+            ? 'ACT'
+            : reg === 'saturation'
+              ? 'SAT'
+              : reg === 'reverse_active'
+                ? 'REV'
+                : 'OFF';
+        const strokeClr =
+          reg === 'saturation'
+            ? '#16a34a'
+            : reg === 'forward_active'
+              ? '#0284c7'
+              : reg === 'reverse_active'
+                ? '#d97706'
+                : '#0f172a';
+        return (
+          <g data-bjt-region={reg}>
+            <line x1={0} y1={0} x2={4} y2={-12} stroke="#64748b" strokeWidth={2} />
+            <line x1={PITCH_PX} y1={0} x2={PITCH_PX} y2={-12} stroke="#64748b" strokeWidth={2} />
+            <line x1={span} y1={0} x2={span - 4} y2={-12} stroke="#64748b" strokeWidth={2} />
+            <rect
+              x={-2}
+              y={-40}
+              width={span + 4}
+              height={28}
+              rx={5}
+              fill={isPnp ? '#312e81' : '#1e293b'}
+              stroke={selected ? '#38bdf8' : strokeClr}
+              strokeWidth={selected ? 2.4 : 1.5}
+            />
+            <text
+              x={span / 2}
+              y={-28}
+              textAnchor="middle"
+              fill="#f8fafc"
+              fontSize="7.5"
+              fontWeight="800"
+              fontFamily="ui-monospace, monospace"
+            >
+              {isPnp ? 'PNP' : 'NPN'} · {regBadge}
+            </text>
+            <text
+              x={span / 2}
+              y={-17}
+              textAnchor="middle"
+              fill="#94a3b8"
+              fontSize="7"
+              fontWeight="700"
+              fontFamily="ui-monospace, monospace"
+            >
+              C B E
+            </text>
+            <text
+              x={span / 2}
+              y={-45}
+              textAnchor="middle"
+              fill="#0f172a"
+              fontSize="8.5"
+              fontWeight="700"
+              fontFamily="ui-monospace, monospace"
+            >
+              {instance.label ?? instance.instanceId}
+              {bjtSt ? ` (${(bjtSt.ic_a * 1000).toFixed(1)}mA)` : ''}
+            </text>
+          </g>
+        );
+      }
+
+      case 'nmos':
+      case 'pmos': {
+        const isPmos = rendererId === 'pmos';
+        const span = 2 * PITCH_PX;
+        const mosSt = operatingState?.kind === 'mosfet' ? operatingState : null;
+        const reg = mosSt?.region ?? 'cutoff';
+        const regBadge = reg === 'triode' ? 'TRI' : reg === 'saturation' ? 'SAT' : 'OFF';
+        const strokeClr =
+          reg === 'triode'
+            ? '#16a34a'
+            : reg === 'saturation'
+              ? '#0284c7'
+              : '#0f172a';
+        return (
+          <g data-mosfet-region={reg}>
+            <line x1={0} y1={0} x2={4} y2={-12} stroke="#64748b" strokeWidth={2} />
+            <line x1={PITCH_PX} y1={0} x2={PITCH_PX} y2={-12} stroke="#64748b" strokeWidth={2} />
+            <line x1={span} y1={0} x2={span - 4} y2={-12} stroke="#64748b" strokeWidth={2} />
+            {/* Heat-sink tab + TO-220 style body */}
+            <rect
+              x={1}
+              y={-46}
+              width={span - 2}
+              height={7}
+              rx={2}
+              fill="#94a3b8"
+            />
+            <circle cx={span / 2} cy={-42.5} r={2} fill="#f8fafc" />
+            <rect
+              x={-2}
+              y={-40}
+              width={span + 4}
+              height={28}
+              rx={4}
+              fill={isPmos ? '#4c1d95' : '#0f172a'}
+              stroke={selected ? '#38bdf8' : strokeClr}
+              strokeWidth={selected ? 2.4 : 1.5}
+            />
+            <text
+              x={span / 2}
+              y={-28}
+              textAnchor="middle"
+              fill="#f8fafc"
+              fontSize="7.5"
+              fontWeight="800"
+              fontFamily="ui-monospace, monospace"
+            >
+              {isPmos ? 'PMOS' : 'NMOS'} · {regBadge}
+            </text>
+            <text
+              x={span / 2}
+              y={-17}
+              textAnchor="middle"
+              fill="#94a3b8"
+              fontSize="7"
+              fontWeight="700"
+              fontFamily="ui-monospace, monospace"
+            >
+              G D S
+            </text>
+            <text
+              x={span / 2}
+              y={-51}
+              textAnchor="middle"
+              fill="#0f172a"
+              fontSize="8.5"
+              fontWeight="700"
+              fontFamily="ui-monospace, monospace"
+            >
+              {instance.label ?? instance.instanceId}
+              {mosSt ? ` (${(mosSt.id_a * 1000).toFixed(1)}mA)` : ''}
+            </text>
+          </g>
+        );
+      }
+
       case 'potentiometer': {
         const rTot = Number(p.totalResistanceOhms ?? 10000);
         const pos = Number(p.wiperPosition ?? 0.5);

@@ -294,6 +294,10 @@ export const InstrumentsDock: React.FC<InstrumentsDockProps> = ({
                         }
                         if (st.kind === 'capacitor') {
                           summary = `V=${st.voltage_v.toFixed(3)}V, ${formatCurrentCompact(st.current_a)}`;
+                        } else if (st.kind === 'bjt') {
+                          summary = `${st.region} · Ic=${formatCurrentCompact(st.ic_a)}, Ib=${formatCurrentCompact(st.ib_a)}`;
+                        } else if (st.kind === 'mosfet') {
+                          summary = `${st.region} · Id=${formatCurrentCompact(st.id_a)}, Vgs=${st.vgs_v.toFixed(2)}V`;
                         }
                         return (
                           <tr key={cid}>

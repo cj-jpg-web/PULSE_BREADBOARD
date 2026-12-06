@@ -93,6 +93,10 @@ export const MultimeterPanel: React.FC<MultimeterPanelProps> = ({
           st.kind === 'push_button'
         ) {
           currentA = st.current_a;
+        } else if (st.kind === 'bjt') {
+          currentA = st.ic_a;
+        } else if (st.kind === 'mosfet') {
+          currentA = st.id_a;
         } else if (st.kind === 'voltage_source') {
           currentA = st.delivered_current_a;
         } else if (st.kind === 'current_source') {

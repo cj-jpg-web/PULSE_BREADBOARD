@@ -112,7 +112,9 @@ fn is_dc_conducting_component(comp: &Component) -> bool {
         | ComponentKind::Diode { .. }
         | ComponentKind::Led { .. }
         | ComponentKind::ZenerDiode { .. }
-        | ComponentKind::TvsDiode { .. } => true,
+        | ComponentKind::TvsDiode { .. }
+        | ComponentKind::Bjt { .. }
+        | ComponentKind::Mosfet { .. } => true,
         ComponentKind::SpstSwitch { closed, .. } => *closed,
         ComponentKind::PushButton { pressed, .. } => *pressed,
         _ => false,
@@ -216,6 +218,18 @@ pub fn measure_impedance(
 
     for comp in &graph.components {
         if is_dc_conducting_component(comp) {
+            if let ComponentKind::Mosfet { params } = &comp.kind {
+                if params.g_gate_leak_s <= 1e-9 {
+                    // Gate oxide is insulated in DC ohmmeter tests; only connect D <-> S (<-> Body)
+                    let d_key = format!("{}:drain", comp.id);
+                    let s_key = format!("{}:source", comp.id);
+                    add_edge(&d_key, &s_key);
+                    if !params.body_tied_to_source {
+                        add_edge(&d_key, &format!("{}:body", comp.id));
+                    }
+                    continue;
+                }
+            }
             let pins = comp.declared_pins();
             if pins.len() >= 2 {
                 let first = format!("{}:{}", comp.id, pins[0]);
@@ -295,6 +309,8 @@ pub fn measure_impedance(
                 | ComponentKind::Led { .. }
                 | ComponentKind::ZenerDiode { .. }
                 | ComponentKind::TvsDiode { .. }
+                | ComponentKind::Bjt { .. }
+                | ComponentKind::Mosfet { .. }
         ) && c
             .declared_pins()
             .iter()

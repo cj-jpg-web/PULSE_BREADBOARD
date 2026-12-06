@@ -430,6 +430,25 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
               {'clamping' in opState && (
                 <div>Clamping: {opState.clamping ? 'ACTIVE' : 'Standby'}</div>
               )}
+              {opState.kind === 'bjt' && (
+                <>
+                  <div>V_BE = {opState.vbe_v.toFixed(4)} V | V_BC = {opState.vbc_v.toFixed(4)} V</div>
+                  <div>V_CE = {opState.vce_v.toFixed(4)} V</div>
+                  <div>I_C = {(opState.ic_a * 1000).toFixed(3)} mA</div>
+                  <div>I_B = {(opState.ib_a * 1000).toFixed(4)} mA | I_E = {(opState.ie_a * 1000).toFixed(3)} mA</div>
+                </>
+              )}
+              {opState.kind === 'mosfet' && (
+                <>
+                  <div>V_GS = {opState.vgs_v.toFixed(4)} V | V_DS = {opState.vds_v.toFixed(4)} V</div>
+                  <div>I_D = {(opState.id_a * 1000).toFixed(3)} mA | I_S = {(opState.is_a * 1000).toFixed(3)} mA</div>
+                  <div>I_G = {opState.ig_a.toExponential(2)} A | I_bd = {(opState.body_diode_current_a * 1000).toFixed(3)} mA</div>
+                  <div>g_m = {(opState.gm_s * 1000).toFixed(2)} mS | g_ds = {(opState.gds_s * 1000).toFixed(3)} mS</div>
+                  {opState.region === 'saturation' && (
+                    <div className="text-[10px] text-sky-800">(Active current-source region)</div>
+                  )}
+                </>
+              )}
             </div>
           </div>
         )}

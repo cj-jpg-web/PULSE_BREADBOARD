@@ -153,6 +153,61 @@ function mapComponentToRust(
         },
       };
     }
+    case 'npn_bjt':
+    case 'pnp_bjt':
+      return {
+        id: comp.instanceId,
+        kind: {
+          type: 'bjt',
+          params: {
+            polarity: def.electrical.primitiveKind === 'pnp_bjt' ? 'pnp' : 'npn',
+            isA: Number(p.isA),
+            betaF: Number(p.betaF),
+            betaR: Number(p.betaR),
+            nf: Number(p.nf ?? 1.0),
+            nr: Number(p.nr ?? 1.0),
+            vtV: Number(p.vtV ?? 0.02585),
+            rcOhms: Number(p.rcOhms ?? 1.0),
+            rbOhms: Number(p.rbOhms ?? 10.0),
+            reOhms: Number(p.reOhms ?? 0.5),
+            gLeakS: Number(p.gLeakS ?? 0.0),
+            gMin: Number(p.gMin ?? 1e-12),
+          },
+        },
+      };
+    case 'nmos':
+    case 'pmos':
+      return {
+        id: comp.instanceId,
+        kind: {
+          type: 'mosfet',
+          params: {
+            polarity: def.electrical.primitiveKind === 'pmos' ? 'pmos' : 'nmos',
+            vthV: Number(p.vthV),
+            kpAPerV2: Number(p.kpAPerV2),
+            lambdaPerV: Number(p.lambdaPerV ?? 0.02),
+            gammaVSqrt: Number(p.gammaVSqrt ?? 0.0),
+            phiV: Number(p.phiV ?? 0.6),
+            rdOhms: Number(p.rdOhms ?? 0.05),
+            rsOhms: Number(p.rsOhms ?? 0.05),
+            gGateLeakS: Number(p.gGateLeakS ?? 1e-12),
+            gMin: Number(p.gMin ?? 1e-12),
+            bodyTiedToSource: true,
+            bodyDiode: {
+              isA: Number(p.bdIsA ?? 1e-12),
+              n: 1.5,
+              vtV: 0.02585,
+              rsOhms: 0.2,
+              gMin: 1e-12,
+              gLeakS: 1e-9,
+              bvV: p.bdBvV !== undefined && p.bdBvV !== null ? Number(p.bdBvV) : 60.0,
+              ibvA: 1e-3,
+              nbv: 1.0,
+              bidirectional: false,
+            },
+          },
+        },
+      };
     case 'led':
       return {
         id: comp.instanceId,
