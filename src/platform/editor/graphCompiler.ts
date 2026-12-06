@@ -17,6 +17,11 @@ import {
   isBreadboardDefinition,
   resolveBreadboardGroupId,
 } from './geometry';
+import {
+  PULSE_GND_REF_ID,
+  expandPulseComponent,
+  isPulseExpandedPrimitive,
+} from '../pulse/pulseGraphExpander';
 
 export interface GraphCompileIssue {
   severity: 'error' | 'warning';
@@ -348,11 +353,25 @@ export function compileProjectToCircuitGraph(
     a.instanceId.localeCompare(b.instanceId)
   );
 
-  const rustComponents: CircuitComponentInput[] = sortedComps.map((comp) =>
-    mapComponentToRust(comp, registry.require(comp.definitionId))
-  );
-
+  const rustComponents: CircuitComponentInput[] = [];
   const rustWires: CircuitWireInput[] = [];
+  let needsPulseGndRef = false;
+
+  for (const comp of sortedComps) {
+    const def = registry.require(comp.definitionId);
+    if (isPulseExpandedPrimitive(def)) {
+      needsPulseGndRef = true;
+      const expanded = expandPulseComponent(comp, def);
+      rustComponents.push(...expanded.components);
+      rustWires.push(...expanded.wires);
+    } else {
+      rustComponents.push(mapComponentToRust(comp, def));
+    }
+  }
+
+  if (needsPulseGndRef) {
+    rustComponents.push({ id: PULSE_GND_REF_ID, kind: { type: 'ground' } });
+  }
 
   // 1. Explicit breadboard pinMounts -> deterministic ideal insertion wires
   for (const comp of sortedComps) {

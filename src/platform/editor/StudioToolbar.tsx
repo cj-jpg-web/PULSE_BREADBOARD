@@ -16,6 +16,8 @@ import {
   Square,
   Trash2,
   Upload,
+  Wrench,
+  Cpu,
 } from 'lucide-react';
 import type { SavedProjectRecord } from '../projects/projectStorage';
 
@@ -55,6 +57,10 @@ interface StudioToolbarProps {
   onStop: () => void;
   onReset: () => void;
   onNewProject: () => void;
+  onLoadPulsePreset?: () => void;
+  onRepairBurned?: () => void;
+  showRepairBurned?: boolean;
+  hasLatchedBurn?: boolean;
   onSaveProject: () => void;
   savedProjects: SavedProjectRecord[];
   onLoadProject: (id: string) => void;
@@ -90,6 +96,10 @@ export const StudioToolbar: React.FC<StudioToolbarProps> = ({
   onStop,
   onReset,
   onNewProject,
+  onLoadPulsePreset,
+  onRepairBurned,
+  showRepairBurned = false,
+  hasLatchedBurn = false,
   onSaveProject,
   savedProjects,
   onLoadProject,
@@ -260,6 +270,22 @@ export const StudioToolbar: React.FC<StudioToolbarProps> = ({
           <RotateCcw className="h-3 w-3" /> Reset
         </button>
 
+        {showRepairBurned && onRepairBurned && (
+          <button
+            type="button"
+            data-testid="btn-repair-burned"
+            onClick={onRepairBurned}
+            title="Replace / Repair Burned Components (F1, D17, AP63203, OLED)"
+            className={`inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs font-bold ${
+              hasLatchedBurn
+                ? 'border-rose-500 bg-rose-600 text-white hover:bg-rose-700'
+                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+            }`}
+          >
+            <Wrench className="h-3 w-3" /> Repair Burned
+          </button>
+        )}
+
         <span
           data-testid="sim-status-badge"
           className={`rounded-md border px-2 py-1 font-mono text-[11px] font-bold ${badgeCls}`}
@@ -306,6 +332,18 @@ export const StudioToolbar: React.FC<StudioToolbarProps> = ({
         >
           <FilePlus2 className="h-3.5 w-3.5" /> New
         </button>
+
+        {onLoadPulsePreset && (
+          <button
+            type="button"
+            data-testid="btn-load-pulse"
+            onClick={onLoadPulsePreset}
+            title="Load Complete 5-Zone PULSE v4 Hardware Bench"
+            className="inline-flex items-center gap-1 rounded-md border border-emerald-300 bg-emerald-50 px-2 py-1 text-xs font-bold text-emerald-800 hover:bg-emerald-100"
+          >
+            <Cpu className="h-3.5 w-3.5" /> PULSE v4
+          </button>
+        )}
 
         <button
           type="button"

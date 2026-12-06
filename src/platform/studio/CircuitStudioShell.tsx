@@ -16,6 +16,10 @@ import {
   type SavedProjectRecord,
 } from '../projects/projectStorage';
 import {
+  createPulseV4DefaultProject,
+  isPulseV4Project,
+} from '../pulse/defaultPulseProject';
+import {
   getDefaultBreadboardProfile,
   isBreadboardDefinition,
   reconcileProjectMounts,
@@ -100,6 +104,68 @@ function toRustParameterUpdate(
   if (key === 'capacitanceF') return { kind: 'capacitor_capacitance', capacitance_f: Number(value) };
   if (key === 'initialVoltageV')
     return { kind: 'capacitor_initial_voltage', initial_voltage_v: Number(value) };
+  return null;
+}
+
+function resolveComponentParamUpdate(
+  comp: PlacedComponentV1,
+  key: string,
+  value: number | string | boolean
+): { targetId: string; update: ParameterUpdateInput } | null {
+  const defId = comp.definitionId;
+  if (!defId.startsWith('pulse.') || defId === 'pulse.tactile_btn') {
+    const upd = toRustParameterUpdate(key, value);
+    return upd ? { targetId: comp.instanceId, update: upd } : null;
+  }
+  if (defId === 'pulse.avidus_ups' && key === 'voltageV' && comp.parameters.connected !== false) {
+    return {
+      targetId: `${comp.instanceId}::__dc_src`,
+      update: { kind: 'voltage_source', voltage_v: Number(value) },
+    };
+  }
+  if ((defId === 'pulse.fuse_hv' || defId === 'pulse.fuse_bb1') && key === 'blown') {
+    return {
+      targetId: comp.instanceId,
+      update: { kind: 'fuse_blown', blown: Boolean(value) },
+    };
+  }
+  if (defId === 'pulse.r_lim' && key === 'resistanceOhms') {
+    return {
+      targetId: comp.instanceId,
+      update: { kind: 'resistance', resistance_ohms: Math.max(0.005, Number(value)) },
+    };
+  }
+  if (defId === 'pulse.mcb_breaker' && key === 'closed') {
+    return {
+      targetId: `${comp.instanceId}::__sw`,
+      update: { kind: 'switch_closed', closed: Boolean(value) },
+    };
+  }
+  if (defId === 'pulse.main_switch' && key === 'closed') {
+    return {
+      targetId: `${comp.instanceId}::__sw`,
+      update:
+        String(comp.parameters.switchType ?? 'dpst') === 'spst'
+          ? { kind: 'switch_closed', closed: Boolean(value) }
+          : { kind: 'dpst_switch_closed', closed: Boolean(value) },
+    };
+  }
+  if (
+    defId === 'pulse.ct_clamp' &&
+    key === 'clampWiring' &&
+    value !== 'unplugged_live' &&
+    comp.parameters.clampWiring !== 'unplugged_live'
+  ) {
+    return {
+      targetId: `${comp.instanceId}::__ct`,
+      update: {
+        kind: 'current_transformer_config',
+        polarity_sign: value === 'reversed' ? -1 : 1,
+        cancelled: value === 'l_plus_n',
+        turns_ratio: 2000,
+      },
+    };
+  }
   return null;
 }
 
@@ -775,10 +841,13 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
           (simStatus === 'running' || simStatus === 'paused') &&
           next.simulationSettings.mode === 'transient'
         ) {
-          const rustUpd = toRustParameterUpdate(key, value);
-          if (rustUpd) {
+          const targetComp = prev.components.find((c) => c.instanceId === instanceId);
+          const resolvedUpd = targetComp
+            ? resolveComponentParamUpdate(targetComp, key, value)
+            : null;
+          if (resolvedUpd) {
             void sharedSimClient
-              .updateParameter(instanceId, rustUpd)
+              .updateParameter(resolvedUpd.targetId, resolvedUpd.update)
               .then((out) => {
                 setTransientSample(out.sample);
                 setSolverDiagnostics(out.diagnostics);
@@ -787,6 +856,25 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
               .catch((err) => {
                 setSolverError(err instanceof Error ? err.message : String(err));
               });
+          } else {
+            const comp = compileProjectToCircuitGraph(next, defaultRegistry);
+            if (comp.ok && comp.graph) {
+              void sharedSimClient
+                .start({
+                  graph: comp.graph,
+                  method: next.simulationSettings.integrationMethod ?? 'trapezoidal',
+                  dtS: next.simulationSettings.timestepUs / 1e6,
+                  autoRun: simStatus === 'running',
+                })
+                .then((r) => {
+                  setTransientSample(r.initialSample);
+                  setSolverError(null);
+                })
+                .catch((err) => {
+                  setSimStatus('error');
+                  setSolverError(err instanceof Error ? err.message : String(err));
+                });
+            }
           }
         }
         return next;
@@ -842,6 +930,116 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
   const wireCurrents =
     transientSample?.wireCurrents ?? dcSolution?.wireCurrents ?? null;
   const branchCurrents = dcSolution?.branchCurrents ?? null;
+
+  // Latch physical component damage detected by Rust solver or reverse-polarity OLED excitation
+  useEffect(() => {
+    setProject((prev) => {
+      let changed = false;
+      const nextComps = prev.components.map((c) => {
+        const st = operatingStates[c.instanceId];
+        if (st?.kind === 'fuse' && st.blown && !c.parameters.blown) {
+          changed = true;
+          return { ...c, parameters: { ...c.parameters, blown: true } };
+        }
+        if (c.definitionId === 'pulse.ipem_plus') {
+          const d17 = operatingStates[`${c.instanceId}::__ipem_d17`];
+          const buck = operatingStates[`${c.instanceId}::__ipem_buck`];
+          const d17Failed = Boolean(d17?.kind === 'diode' && d17.failed_open);
+          const buckDestroyed = Boolean(buck?.kind === 'buck_regulator' && buck.destroyed);
+          if (
+            (d17Failed && !c.parameters.burnedD17) ||
+            (buckDestroyed && !c.parameters.burnedAp63203)
+          ) {
+            changed = true;
+            return {
+              ...c,
+              parameters: {
+                ...c.parameters,
+                burnedD17: Boolean(c.parameters.burnedD17) || d17Failed,
+                burnedAp63203: Boolean(c.parameters.burnedAp63203) || buckDestroyed,
+              },
+            };
+          }
+        }
+        if (
+          c.definitionId === 'pulse.sh1106_oled' &&
+          c.parameters.installed !== false &&
+          c.parameters.pinSwapped === true &&
+          !c.parameters.burnedOled
+        ) {
+          const vVcc = terminalVoltages?.[`${c.instanceId}:vcc`];
+          const vGnd = terminalVoltages?.[`${c.instanceId}:gnd`];
+          if (
+            typeof vVcc === 'number' &&
+            typeof vGnd === 'number' &&
+            Math.abs(vVcc - vGnd) > 1.5
+          ) {
+            changed = true;
+            return { ...c, parameters: { ...c.parameters, burnedOled: true } };
+          }
+        }
+        return c;
+      });
+      return changed ? { ...prev, components: nextComps } : prev;
+    });
+  }, [operatingStates, terminalVoltages]);
+
+  const isPulseBench = useMemo(() => isPulseV4Project(project), [project]);
+  const hasLatchedBurn = useMemo(
+    () =>
+      project.components.some(
+        (c) =>
+          Boolean(c.parameters.blown) ||
+          Boolean(c.parameters.burnedD17) ||
+          Boolean(c.parameters.burnedAp63203) ||
+          Boolean(c.parameters.burnedOled)
+      ),
+    [project.components]
+  );
+
+  const handleRepairBurned = useCallback(() => {
+    setProject((prev) => {
+      const next: CircuitProjectV1 = {
+        ...prev,
+        components: prev.components.map((c) => {
+          const p = { ...c.parameters };
+          if ('blown' in p) p.blown = false;
+          if ('intact' in p && p.intact === false) p.intact = true;
+          if ('burnedD17' in p) p.burnedD17 = false;
+          if ('burnedAp63203' in p) p.burnedAp63203 = false;
+          if ('burnedOled' in p) p.burnedOled = false;
+          return { ...c, parameters: p };
+        }),
+      };
+      if (workerReady && simStatus === 'running' && next.simulationSettings.mode === 'dc') {
+        void evaluateDcNow(next);
+      } else if (
+        workerReady &&
+        (simStatus === 'running' || simStatus === 'paused') &&
+        next.simulationSettings.mode === 'transient'
+      ) {
+        void sharedSimClient
+          .updateParameter('__repair', { kind: 'repair_all_faults' })
+          .then((out) => {
+            setTransientSample(out.sample);
+            setSolverDiagnostics(out.diagnostics);
+            setSolverError(null);
+          })
+          .catch(() => {
+            const comp = compileProjectToCircuitGraph(next, defaultRegistry);
+            if (comp.ok && comp.graph) {
+              void sharedSimClient.start({
+                graph: comp.graph,
+                method: next.simulationSettings.integrationMethod ?? 'trapezoidal',
+                dtS: next.simulationSettings.timestepUs / 1e6,
+                autoRun: simStatus === 'running',
+              });
+            }
+          });
+      }
+      return next;
+    });
+  }, [workerReady, simStatus, evaluateDcNow]);
 
   const statusBanner = !workerReady
     ? workerNotice
@@ -899,9 +1097,19 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
         onPause={() => void handlePause()}
         onStop={() => void handleStop()}
         onReset={() => void handleReset()}
+        onRepairBurned={handleRepairBurned}
+        showRepairBurned={isPulseBench || hasLatchedBurn}
+        hasLatchedBurn={hasLatchedBurn}
         onNewProject={() => {
           void handleStop();
           setProject(createEmptyProject('Untitled Circuit'));
+          setSelectedComponentId(null);
+          setSelectedWireId(null);
+          setWireStart(null);
+        }}
+        onLoadPulsePreset={() => {
+          void handleStop();
+          setProject(createPulseV4DefaultProject());
           setSelectedComponentId(null);
           setSelectedWireId(null);
           setWireStart(null);
