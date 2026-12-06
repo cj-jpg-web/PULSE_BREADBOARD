@@ -757,10 +757,10 @@ export const StudioCanvas: React.FC<StudioCanvasProps> = React.memo(({
         </button>
       </div>
 
-      {isPulseBench && (
+      {isPulseBench && !wireStart && (
         <div
           data-testid="pulse-zone-presets"
-          className="absolute right-3 bottom-14 flex flex-wrap items-center gap-1 rounded-xl border border-slate-200 bg-white/95 px-2 py-1 shadow-md backdrop-blur-xs"
+          className="absolute bottom-3 left-3 flex flex-wrap items-center gap-1 rounded-xl border border-slate-200 bg-white/95 px-2 py-1 shadow-md backdrop-blur-xs"
         >
           {PULSE_VIEWPORT_PRESETS.map((preset) => (
             <button

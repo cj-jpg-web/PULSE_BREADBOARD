@@ -65,15 +65,23 @@ export const ComponentSvgRenderer: React.FC<ComponentSvgRendererProps> = ({
   const renderBody = () => {
     if (rendererId.startsWith('pulse_')) {
       return (
-        <PulseSvgRenderer
-          instance={instance}
-          definition={definition}
-          selected={selected}
-          operatingState={operatingState}
-          allOperatingStates={allOperatingStates}
-          terminalVoltages={terminalVoltages}
-          pulseTelemetry={pulseTelemetry}
-        />
+        <g
+          onDoubleClick={(e) => {
+            if (!onToggleInteractive) return;
+            e.stopPropagation();
+            onToggleInteractive();
+          }}
+        >
+          <PulseSvgRenderer
+            instance={instance}
+            definition={definition}
+            selected={selected}
+            operatingState={operatingState}
+            allOperatingStates={allOperatingStates}
+            terminalVoltages={terminalVoltages}
+            pulseTelemetry={pulseTelemetry}
+          />
+        </g>
       );
     }
     switch (rendererId) {

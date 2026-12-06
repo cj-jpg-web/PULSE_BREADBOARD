@@ -15,6 +15,7 @@ import type {
 } from '../sim/protocol';
 import type { GraphCompileResult } from './graphCompiler';
 import { getDefaultBreadboardProfile, isBreadboardDefinition } from './geometry';
+import { PULSE_DEF_PHOTO_MAP } from '../pulse/pulseAssets';
 import { STUDIO_WIRE_COLORS } from './StudioToolbar';
 
 interface PropertyInspectorProps {
@@ -218,13 +219,24 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
     return (
       <aside className="flex w-72 shrink-0 flex-col overflow-y-auto border-l border-slate-200 bg-white p-3.5 text-xs">
         <div className="mb-3 border-b border-slate-200 pb-2.5">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-1">
             <span className="text-[10px] font-bold uppercase tracking-wider text-sky-700">
               {def.category}
             </span>
-            <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-600">
-              {selectedComponent.rotationDeg}°
-            </span>
+            <div className="flex items-center gap-1">
+              {def.identity.verificationStatus === 'legacy_unverified' && (
+                <span
+                  data-testid="inspector-unverified-badge"
+                  title="Hardware pinout & ratings carried from legacy PULSE repository; unverified against physical bench Rev 1.2606.104P."
+                  className="rounded border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[9.5px] font-extrabold text-amber-900"
+                >
+                  Legacy Unverified
+                </span>
+              )}
+              <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-600">
+                {selectedComponent.rotationDeg}°
+              </span>
+            </div>
           </div>
           <h3 className="mt-0.5 text-sm font-bold text-slate-900">
             {def.identity.productName}
@@ -232,6 +244,15 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
           <div className="font-mono text-[10.5px] text-slate-500">
             ID: {selectedComponent.instanceId} • ({selectedComponent.x}, {selectedComponent.y})
           </div>
+          {PULSE_DEF_PHOTO_MAP[def.id] && (
+            <div className="mt-2 flex items-center justify-center rounded-lg border border-slate-200 bg-slate-50 p-1.5">
+              <img
+                src={PULSE_DEF_PHOTO_MAP[def.id]}
+                alt={def.identity.productName}
+                className="max-h-20 w-auto object-contain"
+              />
+            </div>
+          )}
         </div>
 
         {/* Editable Label */}
@@ -271,6 +292,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
                     <span className="font-semibold text-slate-800">{spec.label}</span>
                     <input
                       type="checkbox"
+                      data-param-key={spec.key}
                       checked={Boolean(val)}
                       onChange={(e) =>
                         onUpdateComponentParam(
@@ -292,6 +314,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
                     </label>
                     <select
                       aria-label={spec.label}
+                      data-param-key={spec.key}
                       value={String(val)}
                       onChange={(e) => {
                         if (isBreadboardDefinition(def.id) && spec.key === 'railMode') {
@@ -336,6 +359,7 @@ export const PropertyInspector: React.FC<PropertyInspectorProps> = ({
                   </div>
                   <input
                     id={`param-${spec.key}`}
+                    data-param-key={spec.key}
                     aria-label={spec.label}
                     type="number"
                     step={spec.step ?? 'any'}

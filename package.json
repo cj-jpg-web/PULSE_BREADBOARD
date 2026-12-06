@@ -15,6 +15,7 @@
     "test:m1-5": "node scripts/verify-m1-5-acceptance.mjs",
     "test:m2-1": "node scripts/verify-m2-1-diodes.mjs",
     "test:m2-2": "node scripts/verify-m2-2-transistors.mjs",
+    "test:pulse": "node scripts/verify-pulse-v4-e2e.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

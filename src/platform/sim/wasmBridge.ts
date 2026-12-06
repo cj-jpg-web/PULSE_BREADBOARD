@@ -187,7 +187,8 @@ export class SimulationWorkerClient {
   }
 
   async start(options: StartSessionOptions): Promise<StartSessionResult> {
-    // Advance optimistic floor so stale telemetry from any previous run is filtered immediately
+    // Advance optimistic epoch so stale telemetry from any previous run is filtered immediately
+    this.activeEpoch += 1;
     const res = await this.send<StartSessionResult>({
       type: 'START',
       options,

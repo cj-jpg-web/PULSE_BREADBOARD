@@ -377,6 +377,7 @@ export const StudioToolbar: React.FC<StudioToolbarProps> = ({
                     <button
                       key={rec.id}
                       type="button"
+                      data-testid={`load-project-${rec.id}`}
                       onClick={() => {
                         onLoadProject(rec.id);
                         setLoadMenuOpen(false);

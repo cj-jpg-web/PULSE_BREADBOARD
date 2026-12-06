@@ -731,7 +731,7 @@ export function createPulseV4DefaultProject(): CircuitProjectV1 {
     connections,
     simulationSettings: {
       mode: 'transient',
-      timestepUs: 500,
+      timestepUs: 200,
       integrationMethod: 'backward_euler',
     },
     firmware: {

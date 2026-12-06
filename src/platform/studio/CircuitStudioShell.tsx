@@ -176,7 +176,7 @@ function resolveComponentParamUpdate(
 
 export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
   const [project, setProject] = useState<CircuitProjectV1>(() =>
-    createEmptyProject('Untitled Circuit')
+    createPulseV4DefaultProject()
   );
   const [savedProjects, setSavedProjects] = useState<SavedProjectRecord[]>(() =>
     listSavedProjects()
@@ -200,7 +200,7 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
   // M1.5 Physics Visualization & Virtual Instruments state
   const [showVoltageOverlay, setShowVoltageOverlay] = useState(false);
   const [instrumentsOpen, setInstrumentsOpen] = useState(true);
-  const [instrumentTab, setInstrumentTab] = useState<InstrumentTab>('multimeter');
+  const [instrumentTab, setInstrumentTab] = useState<InstrumentTab>('pulse');
   const [dockHeightPx, setDockHeightPx] = useState(235);
   const [mmMode, setMmMode] = useState<MeasurementMode>('voltage');
   const [probeRed, setProbeRed] = useState<TerminalEndpoint | null>(null);
@@ -216,6 +216,7 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
   const waveformBufferRef = useRef<WaveformRingBuffer>(new WaveformRingBuffer(2000));
   const recentSamplesRef = useRef<TransientSampleData[]>([]);
   const pulseUiStateRef = useRef<PulseUiState>(INITIAL_PULSE_UI_STATE);
+  const simStartSeqRef = useRef(0);
   const ch1Ref = useRef<string>('');
   const ch2Ref = useRef<string>('');
   ch1Ref.current = ch1Terminal;
@@ -224,7 +225,7 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
   const pushSamplesToScope = useCallback((samples: TransientSampleData[]) => {
     if (samples.length === 0) return;
     const nextRecent = [...recentSamplesRef.current, ...samples];
-    recentSamplesRef.current = nextRecent.length > 48 ? nextRecent.slice(-48) : nextRecent;
+    recentSamplesRef.current = nextRecent.length > 120 ? nextRecent.slice(-120) : nextRecent;
     const pts = samples.map((s) => ({
       timeS: s.timeS,
       ch1V: ch1Ref.current ? (s.terminalVoltages[ch1Ref.current] ?? null) : null,
@@ -325,19 +326,22 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
       setSolverError(compileResult.errors.map((e) => e.message).join(' '));
       return;
     }
+    const seq = ++simStartSeqRef.current;
     try {
       waveformBufferRef.current.clear();
       recentSamplesRef.current = [];
       setWaveformRevision((n) => n + 1);
+      const dtS = project.simulationSettings.timestepUs / 1e6;
       const res = await sharedSimClient.start({
         graph: compileResult.graph,
         method: project.simulationSettings.integrationMethod ?? 'trapezoidal',
-        dtS: project.simulationSettings.timestepUs / 1e6,
-        stepsPerBatch: 10,
+        dtS,
+        stepsPerBatch: dtS < 0.0003 ? 20 : 10,
         maxWaveformSamples: 64,
         tickDelayMs: 25,
         autoRun: true,
       });
+      if (seq !== simStartSeqRef.current) return;
       pushSamplesToScope([res.initialSample]);
       setTransientSample(res.initialSample);
       setDcSolution(null);
@@ -345,6 +349,7 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
       setSolverDiagnostics([]);
       setSimStatus('running');
     } catch (err) {
+      if (seq !== simStartSeqRef.current) return;
       setSimStatus('error');
       if (err instanceof WorkerSimulationError) {
         setSolverError(err.message);
@@ -656,12 +661,16 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
     const validKeys = new Set<string>();
     let defaultCapPos = '';
     let defaultOther = '';
+    let pulseCh1 = '';
+    let pulseCh2 = '';
     for (const c of project.components) {
       const def = defaultRegistry.get(c.definitionId);
       if (!def || def.category === 'breadboard' || c.definitionId === 'core.ground') continue;
       for (const pin of def.footprint.pins) {
         const k = `${c.instanceId}:${pin.id}`;
         validKeys.add(k);
+        if (c.definitionId === 'pulse.ipem_plus' && pin.id === 'DC+') pulseCh1 = k;
+        if (c.definitionId === 'pulse.ipem_plus' && pin.id === 'JP4_3V3') pulseCh2 = k;
         if (!defaultCapPos && c.definitionId === 'core.capacitor' && pin.id === 'pos') {
           defaultCapPos = k;
         }
@@ -675,12 +684,12 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
       validKeys.add(`${w.to.componentInstanceId}:${w.to.pinId}`);
     }
     if (!ch1Terminal || !validKeys.has(ch1Terminal)) {
-      const fallback = defaultCapPos || Array.from(validKeys)[0] || '';
+      const fallback = pulseCh1 || defaultCapPos || Array.from(validKeys)[0] || '';
       setCh1Terminal(fallback);
     }
     if (!ch2Terminal || !validKeys.has(ch2Terminal)) {
       const fallback2 =
-        defaultOther || Array.from(validKeys).find((k) => k !== defaultCapPos) || '';
+        pulseCh2 || defaultOther || Array.from(validKeys).find((k) => k !== defaultCapPos) || '';
       setCh2Terminal(fallback2);
     }
   }, [project.components, project.connections, ch1Terminal, ch2Terminal]);
@@ -872,18 +881,29 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
           } else {
             const comp = compileProjectToCircuitGraph(next, defaultRegistry);
             if (comp.ok && comp.graph) {
+              const seq = ++simStartSeqRef.current;
+              waveformBufferRef.current.clear();
+              recentSamplesRef.current = [];
+              setTransientSample(null);
+              const dtS = next.simulationSettings.timestepUs / 1e6;
               void sharedSimClient
                 .start({
                   graph: comp.graph,
                   method: next.simulationSettings.integrationMethod ?? 'trapezoidal',
-                  dtS: next.simulationSettings.timestepUs / 1e6,
+                  dtS,
+                  stepsPerBatch: dtS < 0.0003 ? 20 : 10,
+                  maxWaveformSamples: 64,
+                  tickDelayMs: 25,
                   autoRun: simStatus === 'running',
                 })
                 .then((r) => {
+                  if (seq !== simStartSeqRef.current) return;
+                  pushSamplesToScope([r.initialSample]);
                   setTransientSample(r.initialSample);
                   setSolverError(null);
                 })
                 .catch((err) => {
+                  if (seq !== simStartSeqRef.current) return;
                   setSimStatus('error');
                   setSolverError(err instanceof Error ? err.message : String(err));
                 });
@@ -920,8 +940,29 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
       if (!target) return;
       if (target.definitionId === 'core.spst_switch') {
         handleUpdateComponentParam(instanceId, 'closed', !target.parameters.closed);
-      } else if (target.definitionId === 'core.push_button') {
+      } else if (
+        target.definitionId === 'core.push_button' ||
+        target.definitionId === 'pulse.tactile_btn'
+      ) {
         handleUpdateComponentParam(instanceId, 'pressed', !target.parameters.pressed);
+      } else if (target.definitionId === 'pulse.wall_outlet') {
+        handleUpdateComponentParam(instanceId, 'wallAcOn', !(target.parameters.wallAcOn ?? true));
+      } else if (
+        target.definitionId === 'pulse.main_switch' ||
+        target.definitionId === 'pulse.mcb_breaker'
+      ) {
+        handleUpdateComponentParam(instanceId, 'closed', !(target.parameters.closed ?? true));
+      } else if (
+        target.definitionId === 'pulse.appliance_fan' ||
+        target.definitionId === 'pulse.appliance_kettle'
+      ) {
+        handleUpdateComponentParam(instanceId, 'enabled', !(target.parameters.enabled ?? true));
+      } else if (target.definitionId === 'pulse.ipem_plus') {
+        handleUpdateComponentParam(
+          instanceId,
+          'cr2032Installed',
+          !(target.parameters.cr2032Installed ?? true)
+        );
       }
     },
     [project.components, handleUpdateComponentParam]
@@ -1037,48 +1078,58 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
   );
 
   const handleRepairBurned = useCallback(() => {
-    setProject((prev) => {
-      const next: CircuitProjectV1 = {
-        ...prev,
-        components: prev.components.map((c) => {
-          const p = { ...c.parameters };
-          if ('blown' in p) p.blown = false;
-          if ('intact' in p && p.intact === false) p.intact = true;
-          if ('burnedD17' in p) p.burnedD17 = false;
-          if ('burnedAp63203' in p) p.burnedAp63203 = false;
-          if ('burnedOled' in p) p.burnedOled = false;
-          return { ...c, parameters: p };
-        }),
-      };
-      if (workerReady && simStatus === 'running' && next.simulationSettings.mode === 'dc') {
-        void evaluateDcNow(next);
-      } else if (
-        workerReady &&
-        (simStatus === 'running' || simStatus === 'paused') &&
-        next.simulationSettings.mode === 'transient'
-      ) {
+    setTransientSample(null);
+    setDcSolution(null);
+    setSolverError(null);
+    setSolverDiagnostics([]);
+    const repairedComps = project.components.map((c) => {
+      const p = { ...c.parameters };
+      if ('blown' in p) p.blown = false;
+      if ('intact' in p && p.intact === false) p.intact = true;
+      if ('burnedD17' in p) p.burnedD17 = false;
+      if ('burnedAp63203' in p) p.burnedAp63203 = false;
+      if ('burnedOled' in p) p.burnedOled = false;
+      return { ...c, parameters: p };
+    });
+    const next: CircuitProjectV1 = { ...project, components: repairedComps };
+    setProject(next);
+
+    if (workerReady && simStatus === 'running' && next.simulationSettings.mode === 'dc') {
+      void evaluateDcNow(next);
+    } else if (
+      workerReady &&
+      (simStatus === 'running' || simStatus === 'paused') &&
+      next.simulationSettings.mode === 'transient'
+    ) {
+      const comp = compileProjectToCircuitGraph(next, defaultRegistry);
+      if (comp.ok && comp.graph) {
+        const seq = ++simStartSeqRef.current;
+        waveformBufferRef.current.clear();
+        recentSamplesRef.current = [];
+        const dtS = next.simulationSettings.timestepUs / 1e6;
         void sharedSimClient
-          .updateParameter('__repair', { kind: 'repair_all_faults' })
+          .start({
+            graph: comp.graph,
+            method: next.simulationSettings.integrationMethod ?? 'trapezoidal',
+            dtS,
+            stepsPerBatch: dtS < 0.0003 ? 20 : 10,
+            maxWaveformSamples: 64,
+            tickDelayMs: 25,
+            autoRun: simStatus === 'running',
+          })
           .then((out) => {
-            setTransientSample(out.sample);
-            setSolverDiagnostics(out.diagnostics);
+            if (seq !== simStartSeqRef.current) return;
+            pushSamplesToScope([out.initialSample]);
+            setTransientSample(out.initialSample);
             setSolverError(null);
           })
-          .catch(() => {
-            const comp = compileProjectToCircuitGraph(next, defaultRegistry);
-            if (comp.ok && comp.graph) {
-              void sharedSimClient.start({
-                graph: comp.graph,
-                method: next.simulationSettings.integrationMethod ?? 'trapezoidal',
-                dtS: next.simulationSettings.timestepUs / 1e6,
-                autoRun: simStatus === 'running',
-              });
-            }
+          .catch((err) => {
+            if (seq !== simStartSeqRef.current) return;
+            setSolverError(err instanceof Error ? err.message : String(err));
           });
       }
-      return next;
-    });
-  }, [workerReady, simStatus, evaluateDcNow]);
+    }
+  }, [project, workerReady, simStatus, evaluateDcNow, pushSamplesToScope]);
 
   const statusBanner = !workerReady
     ? workerNotice

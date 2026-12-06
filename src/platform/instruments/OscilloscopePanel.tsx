@@ -4,6 +4,7 @@ import type { CircuitProjectV1 } from '../schema/types';
 import type { ComponentRegistry } from '../registry/ComponentRegistry';
 import type { IntegrationMethod } from '../sim/protocol';
 import type { WaveformRingBuffer } from '../sim/waveformBuffer';
+import { isPulseV4Project } from '../pulse/defaultPulseProject';
 
 export interface OscilloscopePanelProps {
   project: CircuitProjectV1;
@@ -199,7 +200,14 @@ export const OscilloscopePanel: React.FC<OscilloscopePanelProps> = ({
     setCursorTimeS(startS + ratio * spanS);
   };
 
+  const isPulseBench = useMemo(() => isPulseV4Project(project), [project]);
   const retPct = Math.round(waveformBuffer.retainedFraction * 100);
+
+  const applyPulsePreset = (ch1: string, ch2: string, nextVPerDiv: number) => {
+    onChangeCh1(ch1);
+    onChangeCh2(ch2);
+    setVPerDiv(nextVPerDiv);
+  };
 
   return (
     <div
@@ -208,6 +216,38 @@ export const OscilloscopePanel: React.FC<OscilloscopePanelProps> = ({
     >
       {/* Left: Channel & Timebase Controls */}
       <div className="flex flex-col gap-2 lg:col-span-4">
+        {isPulseBench && (
+          <div data-testid="scope-pulse-presets" className="flex flex-wrap gap-1">
+            <button
+              type="button"
+              onClick={() => applyPulsePreset('ipem:DC+', 'ipem:JP4_3V3', 2)}
+              className="rounded border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[10px] font-bold text-sky-900 hover:bg-sky-100"
+            >
+              12V &amp; 3.3V
+            </button>
+            <button
+              type="button"
+              onClick={() => applyPulsePreset('ipem:AC1', 'tx3w:s1', 10)}
+              className="rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-bold text-amber-900 hover:bg-amber-100"
+            >
+              TB11 &amp; Tx
+            </button>
+            <button
+              type="button"
+              onClick={() => applyPulsePreset('ipem:CT1P', 'ipem:CT3P', 0.5)}
+              className="rounded border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-bold text-emerald-900 hover:bg-emerald-100"
+            >
+              CT1 &amp; CT3
+            </button>
+            <button
+              type="button"
+              onClick={() => applyPulsePreset('ipem:JP4_SDA', 'ipem:JP4_SCL', 1)}
+              className="rounded border border-purple-200 bg-purple-50 px-1.5 py-0.5 text-[10px] font-bold text-purple-900 hover:bg-purple-100"
+            >
+              SDA &amp; SCL
+            </button>
+          </div>
+        )}
         <div className="grid grid-cols-2 gap-1.5">
           <div>
             <label className="block text-[10px] font-bold uppercase text-sky-700">CH1 (Blue)</label>
