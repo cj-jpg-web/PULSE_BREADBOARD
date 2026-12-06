@@ -66,7 +66,9 @@ async function main() {
     });
 
     await page.goto(URL, { waitUntil: 'networkidle' });
-    await page.waitForSelector('text=CONNECTED', { timeout: 15000 });
+    await page.waitForSelector('[data-testid="sim-status-badge"]:has-text("STOPPED")', {
+      timeout: 15000,
+    });
 
     const report = await page.evaluate(async () => {
       const bridge = window.__PULSE_SIM_BRIDGE__;
@@ -379,7 +381,7 @@ async function main() {
     await page.getByRole('button', { name: /^Legacy PULSE v4$/i }).click();
     await page.waitForSelector('text=PULSE v4 Interactive Bench', { timeout: 5000 });
     await page.getByRole('button', { name: /^Circuit Studio$/i }).click();
-    await page.waitForSelector('text=Circuit Studio — Universal Electronics Platform', {
+    await page.waitForSelector('text=Component Library', {
       timeout: 5000,
     });
 

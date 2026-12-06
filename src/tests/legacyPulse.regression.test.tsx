@@ -5,7 +5,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../platform/sim/wasmBridge', () => ({
   getWasmEngineStatus: vi.fn().mockRejectedValue(new Error('WASM Worker mocked in jsdom')),
   validateProjectViaWasm: vi.fn(),
-  sharedSimClient: {},
+  sharedSimClient: {
+    onTelemetry: () => () => {},
+    onRuntimeError: () => () => {},
+  },
 }));
 
 import { App } from '../App';
@@ -85,16 +88,12 @@ describe('Legacy PULSE v4 UI & Mode Switcher', () => {
   it('switches cleanly between Circuit Studio and Legacy PULSE v4', () => {
     render(<App initialMode="studio" />);
 
-    expect(
-      screen.getByText('Circuit Studio — Universal Electronics Platform')
-    ).toBeInTheDocument();
+    expect(screen.getByText('Component Library')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /^Legacy PULSE v4$/i }));
     expect(screen.getByText('PULSE v4 Interactive Bench')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /^Circuit Studio$/i }));
-    expect(
-      screen.getByText('Circuit Studio — Universal Electronics Platform')
-    ).toBeInTheDocument();
+    expect(screen.getByText('Component Library')).toBeInTheDocument();
   });
 });

@@ -52,9 +52,11 @@ export interface ComponentParameterSpec {
   label: string;
   unit: string;
   defaultValue: number | string | boolean;
+  valueType?: 'number' | 'string' | 'boolean' | 'select';
   min?: number;
   max?: number;
   step?: number;
+  options?: { value: string; label: string }[];
 }
 
 export interface ComponentRatings {
@@ -114,13 +116,34 @@ export interface ComponentDefinition {
   };
 }
 
+export interface BreadboardPinMount {
+  boardInstanceId: string;
+  holeId: string;
+}
+
+export interface BreadboardRailSegmentation {
+  kind: 'continuous' | 'center_split' | 'segments';
+  split_after_col?: number;
+  ranges?: [number, number][];
+}
+
+export interface BreadboardProfileSpec {
+  columns: number;
+  railSegmentation: BreadboardRailSegmentation;
+  railOverrides?: Record<string, BreadboardRailSegmentation>;
+  customGroups?: string[][];
+}
+
 export interface PlacedComponentV1 {
   instanceId: string;
   definitionId: string;
+  label?: string;
   x: number;
   y: number;
   rotationDeg: 0 | 90 | 180 | 270;
   parameters: Record<string, number | string | boolean>;
+  breadboardProfile?: BreadboardProfileSpec;
+  pinMounts?: Record<string, BreadboardPinMount>;
   boardMount?: {
     boardInstanceId: string;
     anchorCol: number;
@@ -139,6 +162,9 @@ export interface WireConnectionV1 {
     pinId: string;
   };
   color: string;
+  wireKind?: 'ideal' | 'resistive' | 'current_probe';
+  resistanceOhms?: number;
+  waypoints?: { x: number; y: number }[];
 }
 
 export interface SimulationSettingsV1 {
