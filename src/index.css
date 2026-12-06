@@ -1,0 +1,16 @@
+@import "tailwindcss";
+
+.cad-grid {
+  background-color: #ffffff;
+  background-image: radial-gradient(#e2e8f0 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+@keyframes scorchPulse {
+  0%, 100% { opacity: 0.4; transform: scale(0.96); }
+  50% { opacity: 0.82; transform: scale(1.05); }
+}
+
+.fault-glow {
+  animation: scorchPulse 1.3s ease-in-out infinite;
+}
