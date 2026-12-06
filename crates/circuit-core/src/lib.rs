@@ -7,19 +7,24 @@ pub mod types;
 
 pub use diode::{evaluate_junction, limit_junction_voltage, DiodeEvaluation, DiodeModelParams};
 pub use graph::{
-    breadboard_internal_group, compile_graph, BreadboardKind, CircuitGraph, CompilationMode,
-    CompiledCircuit, Component, ComponentKind, TerminalRef, Wire, WireKind,
+    breadboard_internal_group, breadboard_internal_group_for_profile, compile_graph,
+    BreadboardKind, BreadboardProfile, CircuitGraph, CompilationMode, CompiledCircuit, Component,
+    ComponentKind, RailSegmentation, TerminalRef, Wire, WireKind,
 };
 pub use linalg::{max_residual, solve_linear_system, LinearSolveError};
-pub use mna::{solve_dc, verify_kcl_kvl, DcSolution, KclKvlReport, SolverConfig};
+pub use mna::{
+    solve_dc, verify_kcl_kvl, ComponentOperatingState, DcSolution, KclKvlReport, SolverConfig,
+};
 pub use transient::{
-    run_transient, CapacitorState, IntegrationMethod, TransientConfig, TransientResult,
-    TransientSample, TransientSession,
+    run_transient, BatchStepOutcome, CapacitorState, IntegrationMethod, ParameterUpdate,
+    ParameterUpdateOutcome, SessionSnapshot, StateReconciliationReport, TransientConfig,
+    TransientResult, TransientSample, TransientSession,
 };
 pub use types::{
     engine_status, validate_project_envelope, Diagnostic, DiagnosticCode, DiagnosticSeverity,
     EngineStatus, EnvelopeValidationResult, MeasurementMode, ModelFidelity, ProjectEnvelope,
     VerificationStatus, ENGINE_NAME, ENGINE_STAGE, ENGINE_VERSION, PROJECT_SCHEMA_VERSION,
+    RESPONSE_SCHEMA_VERSION,
 };
 
 #[cfg(test)]
@@ -27,10 +32,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn engine_status_reports_m1_2_solver_core() {
+    fn engine_status_reports_m1_3_wasm_worker() {
         let status = engine_status();
         assert_eq!(status.engine_name, "pulse-circuit-core");
-        assert_eq!(status.stage, "m1.2-solver-core");
+        assert_eq!(status.stage, "m1.3-wasm-worker");
         assert_eq!(status.schema_version, PROJECT_SCHEMA_VERSION);
         assert!(status.mna_solver_ready);
         assert_eq!(status.supported_measurement_modes.len(), 4);

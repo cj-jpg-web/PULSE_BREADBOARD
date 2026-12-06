@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 vi.mock('../platform/sim/wasmBridge', () => ({
   getWasmEngineStatus: vi.fn().mockRejectedValue(new Error('WASM Worker mocked in jsdom')),
   validateProjectViaWasm: vi.fn(),
+  sharedSimClient: {},
 }));
 
 import { App } from '../App';

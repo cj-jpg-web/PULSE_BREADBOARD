@@ -27,6 +27,7 @@ name = "circuit-wasm"
 version = "0.1.0"
 dependencies = [
  "circuit-core",
+ "serde",
  "serde_json",
  "wasm-bindgen",
 ]

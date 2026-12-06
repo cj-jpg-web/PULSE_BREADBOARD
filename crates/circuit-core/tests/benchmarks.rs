@@ -706,8 +706,20 @@ fn benchmark_14_wire_currents_and_breadboard_topology() {
     let graph_bb = CircuitGraph {
         components: vec![
             Component::new("gnd", ComponentKind::Ground),
-            Component::new("bb1", ComponentKind::Breadboard { kind: BreadboardKind::Bb400 }),
-            Component::new("bb2", ComponentKind::Breadboard { kind: BreadboardKind::Bb830 }),
+            Component::new(
+                "bb1",
+                ComponentKind::Breadboard {
+                    kind: BreadboardKind::Bb400,
+                    profile: None,
+                },
+            ),
+            Component::new(
+                "bb2",
+                ComponentKind::Breadboard {
+                    kind: BreadboardKind::Bb830,
+                    profile: None,
+                },
+            ),
             Component::new(
                 "v1",
                 ComponentKind::VoltageSource {

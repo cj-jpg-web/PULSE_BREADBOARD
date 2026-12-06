@@ -1,7 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowRight, CheckCircle2, Cpu, Layers, ShieldCheck, Wrench } from 'lucide-react';
 import type { EngineStatus } from '../schema/types';
-import { getWasmEngineStatus } from '../sim/wasmBridge';
+import { getWasmEngineStatus, sharedSimClient } from '../sim/wasmBridge';
+
+declare global {
+  interface Window {
+    __PULSE_SIM_BRIDGE__?: typeof sharedSimClient;
+  }
+}
 
 interface CircuitStudioShellProps {
   onOpenLegacyPulse: () => void;
@@ -14,6 +20,9 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = ({
   const [workerError, setWorkerError] = useState<string | null>(null);
 
   useEffect(() => {
+    if (typeof window !== 'undefined') {
+      window.__PULSE_SIM_BRIDGE__ = sharedSimClient;
+    }
     let cancelled = false;
     getWasmEngineStatus()
       .then((res) => {
@@ -38,14 +47,14 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = ({
         <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-200 pb-4">
           <div>
             <div className="mb-1.5 inline-flex items-center gap-1.5 rounded-full border border-sky-200 bg-sky-50 px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wide text-sky-700">
-              <Cpu className="h-3.5 w-3.5" /> Milestone 1.1 • Platform Scaffold
+              <Cpu className="h-3.5 w-3.5" /> Milestone 1.3 • WASM &amp; Worker Runtime
             </div>
             <h2 className="text-xl font-bold text-slate-900">
               Circuit Studio — Universal Electronics Platform
             </h2>
             <p className="mt-1 text-xs text-slate-600">
-              Browser-first workspace backed by Rust/WebAssembly in a Web Worker. The MNA solver,
-              component palette, breadboard editor, and instruments follow in M1.2–M1.6.
+              Browser-first workspace running the Rust MNA DC &amp; RC transient engine inside a
+              dedicated WebAssembly Web Worker. Interactive editor &amp; instruments follow in M1.4–M1.5.
             </p>
           </div>
 
@@ -94,8 +103,8 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = ({
               </div>
               <div className="rounded-lg border border-slate-200 bg-white p-2.5">
                 <div className="text-[10px] text-slate-400">MNA SOLVER</div>
-                <div className="font-bold text-amber-700">
-                  {status.mnaSolverReady ? 'READY' : 'PENDING (M1.2)'}
+                <div className="font-bold text-emerald-700">
+                  {status.mnaSolverReady ? 'READY IN WORKER' : 'PENDING'}
                 </div>
               </div>
             </div>
@@ -108,29 +117,28 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = ({
           )}
         </div>
 
-        {/* M1.1 Scope & Next Milestones */}
+        {/* M1.3 Scope & Next Milestones */}
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           <div className="rounded-xl border border-slate-200 bg-white p-4">
             <div className="mb-2 flex items-center gap-1.5 text-xs font-bold text-slate-900">
-              <CheckCircle2 className="h-4 w-4 text-emerald-600" /> Verified in M1.1
+              <CheckCircle2 className="h-4 w-4 text-emerald-600" /> Verified through M1.3
             </div>
             <ul className="space-y-1 text-xs text-slate-600">
-              <li>• Cloned baseline Git history &amp; created feat/universal-platform branch</li>
-              <li>• Preserved Legacy PULSE v4 workbench behind app mode switcher</li>
-              <li>• Rust workspace (circuit-core + circuit-wasm) &amp; wasm-pack pipeline</li>
-              <li>• Versioned CircuitProjectV1 schema &amp; Vitest regression suite</li>
+              <li>• M1.1: Repository transition, legacy mode switch &amp; project schema</li>
+              <li>• M1.2: Authoritative circuit graph, MNA DC, Shockley LED &amp; RC transient</li>
+              <li>• M1.3: Stateful WASM API, deterministic Web Worker clock &amp; live updates</li>
+              <li>• M1.3: Configurable breadboard profiles &amp; real-browser verification</li>
             </ul>
           </div>
 
           <div className="rounded-xl border border-slate-200 bg-white p-4">
             <div className="mb-2 flex items-center gap-1.5 text-xs font-bold text-slate-900">
-              <Wrench className="h-4 w-4 text-sky-600" /> Next Up: M1.2 – M1.6 (Milestone 1)
+              <Wrench className="h-4 w-4 text-sky-600" /> Next Up: M1.4 – M1.6 (Milestone 1)
             </div>
             <ul className="space-y-1 text-xs text-slate-600">
-              <li>• M1.2: Authoritative graph, linear DC MNA, diode/LED &amp; RC transient</li>
-              <li>• M1.3: Real-time Web Worker stepping decoupled from browser FPS</li>
               <li>• M1.4: Universal Component Registry &amp; drag/drop breadboard editor</li>
               <li>• M1.5: Physics-driven visuals, Multimeter, 2-Ch Scope &amp; JSON I/O</li>
+              <li>• M1.6: End-to-end BUILD → CONNECT → RUN → MEASURE → SAVE verification</li>
             </ul>
           </div>
         </div>

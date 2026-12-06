@@ -32,6 +32,63 @@ pub enum BreadboardKind {
     Bb830,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RailSegmentation {
+    Continuous,
+    CenterSplit { split_after_col: u32 },
+    Segments { ranges: Vec<(u32, u32)> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BreadboardProfile {
+    pub columns: u32,
+    pub rail_segmentation: RailSegmentation,
+    #[serde(default)]
+    pub rail_overrides: BTreeMap<String, RailSegmentation>,
+    #[serde(default)]
+    pub custom_groups: Vec<Vec<String>>,
+}
+
+impl BreadboardProfile {
+    pub fn standard_400() -> Self {
+        Self {
+            columns: 30,
+            rail_segmentation: RailSegmentation::Continuous,
+            rail_overrides: BTreeMap::new(),
+            custom_groups: Vec::new(),
+        }
+    }
+
+    pub fn standard_830_split() -> Self {
+        Self {
+            columns: 63,
+            rail_segmentation: RailSegmentation::CenterSplit { split_after_col: 30 },
+            rail_overrides: BTreeMap::new(),
+            custom_groups: Vec::new(),
+        }
+    }
+
+    pub fn standard_830_continuous() -> Self {
+        Self {
+            columns: 63,
+            rail_segmentation: RailSegmentation::Continuous,
+            rail_overrides: BTreeMap::new(),
+            custom_groups: Vec::new(),
+        }
+    }
+}
+
+impl BreadboardKind {
+    pub fn default_profile(self) -> BreadboardProfile {
+        match self {
+            BreadboardKind::Bb400 => BreadboardProfile::standard_400(),
+            BreadboardKind::Bb830 => BreadboardProfile::standard_830_split(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WireKind {
@@ -61,6 +118,8 @@ pub enum ComponentKind {
     Ground,
     Breadboard {
         kind: BreadboardKind,
+        #[serde(default)]
+        profile: Option<BreadboardProfile>,
     },
     Resistor {
         resistance_ohms: f64,
@@ -162,6 +221,16 @@ pub fn breadboard_internal_group(
     kind: BreadboardKind,
     pin_id: &str,
 ) -> Option<String> {
+    breadboard_internal_group_for_profile(board_id, &kind.default_profile(), pin_id)
+}
+
+/// Maps a breadboard terminal pin ID (e.g., `"j:4"`, `"T+:14"`, `"a:35"`) to its internal
+/// conductive strip/rail group name using an explicit physical `BreadboardProfile`.
+pub fn breadboard_internal_group_for_profile(
+    board_id: &str,
+    profile: &BreadboardProfile,
+    pin_id: &str,
+) -> Option<String> {
     let mut parts = pin_id.split(':');
     let row = parts.next()?;
     let col_str = parts.next()?;
@@ -169,22 +238,34 @@ pub fn breadboard_internal_group(
         return None;
     }
     let col: u32 = col_str.parse().ok()?;
-    let max_col = match kind {
-        BreadboardKind::Bb400 => 30,
-        BreadboardKind::Bb830 => 63,
-    };
-    if col < 1 || col > max_col {
+    if col < 1 || col > profile.columns {
         return None;
     }
 
     match row {
-        "T-" | "T+" | "B+" | "B-" => match kind {
-            BreadboardKind::Bb400 => Some(format!("{board_id}:rail:{row}")),
-            BreadboardKind::Bb830 => {
-                let half = if col <= 30 { "L" } else { "R" };
-                Some(format!("{board_id}:rail:{row}:{half}"))
-            }
-        },
+        "T-" | "T+" | "B+" | "B-" => {
+            let seg = profile
+                .rail_overrides
+                .get(row)
+                .unwrap_or(&profile.rail_segmentation);
+            let seg_label = match seg {
+                RailSegmentation::Continuous => "all".to_string(),
+                RailSegmentation::CenterSplit { split_after_col } => {
+                    if col <= *split_after_col {
+                        "L".to_string()
+                    } else {
+                        "R".to_string()
+                    }
+                }
+                RailSegmentation::Segments { ranges } => {
+                    let idx = ranges
+                        .iter()
+                        .position(|&(start, end)| col >= start && col <= end)?;
+                    format!("S{idx}")
+                }
+            };
+            Some(format!("{board_id}:rail:{row}:{seg_label}"))
+        }
         "j" | "i" | "h" | "g" | "f" => Some(format!("{board_id}:top:{col}")),
         "e" | "d" | "c" | "b" | "a" => Some(format!("{board_id}:bot:{col}")),
         _ => None,
@@ -278,6 +359,7 @@ pub enum CompiledElement {
         b: usize,
         closed: bool,
         r_on_ohms: f64,
+        is_push_button: bool,
     },
     Diode {
         component_id: String,
@@ -285,6 +367,7 @@ pub enum CompiledElement {
         cathode: usize,
         internal_node: usize,
         params: DiodeModelParams,
+        is_led: bool,
     },
     ResistiveWire {
         wire_id: String,
@@ -327,13 +410,16 @@ pub fn compile_graph(graph: &CircuitGraph, mode: CompilationMode) -> CompiledCir
     let mut diagnostics = Vec::new();
     let mut has_fatal_errors = false;
 
-    let mut breadboards: HashMap<String, BreadboardKind> = HashMap::new();
+    let mut breadboards: HashMap<String, BreadboardProfile> = HashMap::new();
     let mut ground_terminals: Vec<String> = Vec::new();
 
     for comp in &graph.components {
         match &comp.kind {
-            ComponentKind::Breadboard { kind } => {
-                breadboards.insert(comp.id.clone(), *kind);
+            ComponentKind::Breadboard { kind, profile } => {
+                breadboards.insert(
+                    comp.id.clone(),
+                    profile.clone().unwrap_or_else(|| kind.default_profile()),
+                );
             }
             ComponentKind::Ground => {
                 ground_terminals.push(format!("{}:gnd", comp.id));
@@ -343,8 +429,10 @@ pub fn compile_graph(graph: &CircuitGraph, mode: CompilationMode) -> CompiledCir
     }
 
     let resolve_group = |t: &TerminalRef| -> String {
-        if let Some(kind) = breadboards.get(&t.component_id) {
-            if let Some(grp) = breadboard_internal_group(&t.component_id, *kind, &t.pin_id) {
+        if let Some(profile) = breadboards.get(&t.component_id) {
+            if let Some(grp) =
+                breadboard_internal_group_for_profile(&t.component_id, profile, &t.pin_id)
+            {
                 return grp;
             }
         }
@@ -352,6 +440,19 @@ pub fn compile_graph(graph: &CircuitGraph, mode: CompilationMode) -> CompiledCir
     };
 
     let mut uf = UnionFind::default();
+
+    // Apply custom internal breadboard connectivity groups declared in profiles
+    for (board_id, profile) in &breadboards {
+        for group_pins in &profile.custom_groups {
+            if let Some(first_pin) = group_pins.first() {
+                let first_grp = resolve_group(&TerminalRef::new(board_id, first_pin));
+                for pin in group_pins.iter().skip(1) {
+                    let grp = resolve_group(&TerminalRef::new(board_id, pin));
+                    uf.union(&first_grp, &grp);
+                }
+            }
+        }
+    }
 
     // Canonicalize all ground terminals together
     if let Some(first_gnd) = ground_terminals.first() {
@@ -647,8 +748,32 @@ pub fn compile_graph(graph: &CircuitGraph, mode: CompilationMode) -> CompiledCir
                     }
                 }
             }
-            ComponentKind::SpstSwitch { closed, r_on_ohms }
-            | ComponentKind::PushButton {
+            ComponentKind::SpstSwitch { closed, r_on_ohms } => {
+                let a = terminal_nodes[&format!("{}:a", comp.id)];
+                let b = terminal_nodes[&format!("{}:b", comp.id)];
+                used_nodes.insert(a);
+                used_nodes.insert(b);
+                if *closed {
+                    record_active_edge(&mut used_nodes, &mut active_adj, a, b);
+                } else {
+                    diagnostics.push(Diagnostic {
+                        code: DiagnosticCode::OpenBranch,
+                        severity: DiagnosticSeverity::Info,
+                        message: format!("Switch '{}' is open (non-conducting).", comp.id),
+                        component_id: Some(comp.id.clone()),
+                        node_id: None,
+                    });
+                }
+                elements.push(CompiledElement::Switch {
+                    component_id: comp.id.clone(),
+                    a,
+                    b,
+                    closed: *closed,
+                    r_on_ohms: r_on_ohms.max(1e-6),
+                    is_push_button: false,
+                });
+            }
+            ComponentKind::PushButton {
                 pressed: closed,
                 r_on_ohms,
             } => {
@@ -662,7 +787,7 @@ pub fn compile_graph(graph: &CircuitGraph, mode: CompilationMode) -> CompiledCir
                     diagnostics.push(Diagnostic {
                         code: DiagnosticCode::OpenBranch,
                         severity: DiagnosticSeverity::Info,
-                        message: format!("Switch/button '{}' is open (non-conducting).", comp.id),
+                        message: format!("PushButton '{}' is open (non-conducting).", comp.id),
                         component_id: Some(comp.id.clone()),
                         node_id: None,
                     });
@@ -673,9 +798,10 @@ pub fn compile_graph(graph: &CircuitGraph, mode: CompilationMode) -> CompiledCir
                     b,
                     closed: *closed,
                     r_on_ohms: r_on_ohms.max(1e-6),
+                    is_push_button: true,
                 });
             }
-            ComponentKind::Diode { params } | ComponentKind::Led { params } => {
+            ComponentKind::Diode { params } => {
                 let anode = terminal_nodes[&format!("{}:anode", comp.id)];
                 let cathode = terminal_nodes[&format!("{}:cathode", comp.id)];
                 let internal_node = next_node;
@@ -688,6 +814,23 @@ pub fn compile_graph(graph: &CircuitGraph, mode: CompilationMode) -> CompiledCir
                     cathode,
                     internal_node,
                     params: *params,
+                    is_led: false,
+                });
+            }
+            ComponentKind::Led { params } => {
+                let anode = terminal_nodes[&format!("{}:anode", comp.id)];
+                let cathode = terminal_nodes[&format!("{}:cathode", comp.id)];
+                let internal_node = next_node;
+                next_node += 1;
+                record_active_edge(&mut used_nodes, &mut active_adj, anode, internal_node);
+                record_active_edge(&mut used_nodes, &mut active_adj, internal_node, cathode);
+                elements.push(CompiledElement::Diode {
+                    component_id: comp.id.clone(),
+                    anode,
+                    cathode,
+                    internal_node,
+                    params: *params,
+                    is_led: true,
                 });
             }
         }

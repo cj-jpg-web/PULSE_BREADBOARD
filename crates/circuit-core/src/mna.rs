@@ -26,6 +26,57 @@ impl Default for SolverConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ComponentOperatingState {
+    Resistor {
+        voltage_drop_v: f64,
+        current_a: f64,
+        power_w: f64,
+    },
+    Potentiometer {
+        current_aw_a: f64,
+        current_wb_a: f64,
+        power_w: f64,
+    },
+    Capacitor {
+        voltage_v: f64,
+        current_a: f64,
+        energy_j: f64,
+    },
+    Diode {
+        voltage_v: f64,
+        junction_voltage_v: f64,
+        current_a: f64,
+        conducting: bool,
+        power_w: f64,
+    },
+    Led {
+        voltage_v: f64,
+        junction_voltage_v: f64,
+        current_a: f64,
+        conducting: bool,
+        power_w: f64,
+    },
+    Switch {
+        closed: bool,
+        current_a: f64,
+    },
+    PushButton {
+        pressed: bool,
+        current_a: f64,
+    },
+    VoltageSource {
+        voltage_v: f64,
+        delivered_current_a: f64,
+        power_w: f64,
+    },
+    CurrentSource {
+        current_a: f64,
+        voltage_drop_v: f64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DcSolution {
     pub converged: bool,
@@ -35,6 +86,7 @@ pub struct DcSolution {
     pub terminal_voltages: BTreeMap<String, f64>,
     pub branch_currents: BTreeMap<String, f64>,
     pub wire_currents: BTreeMap<String, f64>,
+    pub component_states: BTreeMap<String, ComponentOperatingState>,
     pub diode_junction_voltages: BTreeMap<String, f64>,
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -263,6 +315,7 @@ pub(crate) fn solve_compiled(
                     cathode,
                     internal_node,
                     params,
+                    ..
                 } => {
                     let vj = diode_vj[component_id];
                     let eval = evaluate_junction(params, vj);
@@ -355,6 +408,7 @@ pub(crate) fn solve_compiled(
                 cathode,
                 internal_node,
                 params,
+                ..
             } = el
             {
                 let v_old = diode_vj[component_id];
@@ -438,21 +492,30 @@ pub(crate) fn solve_compiled(
     }
 }
 
+pub(crate) struct ExtractedResults {
+    pub terminal_voltages: BTreeMap<String, f64>,
+    pub branch_currents: BTreeMap<String, f64>,
+    pub wire_currents: BTreeMap<String, f64>,
+    pub component_states: BTreeMap<String, ComponentOperatingState>,
+}
+
 pub(crate) fn extract_results(
     compiled: &CompiledCircuit,
     step: &MnaStepOutput,
     cap_companions: &BTreeMap<String, CapacitorCompanion>,
-) -> (
-    BTreeMap<String, f64>,
-    BTreeMap<String, f64>,
-    BTreeMap<String, f64>,
-) {
+) -> ExtractedResults {
     let mut terminal_voltages = BTreeMap::new();
     let mut branch_currents = BTreeMap::new();
     let mut wire_currents = BTreeMap::new();
+    let mut component_states = BTreeMap::new();
 
     if !step.converged {
-        return (terminal_voltages, branch_currents, wire_currents);
+        return ExtractedResults {
+            terminal_voltages,
+            branch_currents,
+            wire_currents,
+            component_states,
+        };
     }
 
     let v = |n: usize| -> f64 { step.node_voltages.get(&n).copied().unwrap_or(0.0) };
@@ -469,7 +532,17 @@ pub(crate) fn extract_results(
                 b,
                 resistance_ohms,
             } => {
-                branch_currents.insert(component_id.clone(), (v(*a) - v(*b)) / resistance_ohms);
+                let dv = v(*a) - v(*b);
+                let i = dv / resistance_ohms;
+                branch_currents.insert(component_id.clone(), i);
+                component_states.insert(
+                    component_id.clone(),
+                    ComponentOperatingState::Resistor {
+                        voltage_drop_v: dv,
+                        current_a: i,
+                        power_w: dv * i,
+                    },
+                );
             }
             CompiledElement::Potentiometer {
                 component_id,
@@ -479,47 +552,98 @@ pub(crate) fn extract_results(
                 r_aw,
                 r_wb,
             } => {
-                // Report current entering pin `a` into pot
-                let i_a = (v(*a) - v(*wiper)) / r_aw;
-                let i_b = (v(*wiper) - v(*b)) / r_wb;
+                let dv_aw = v(*a) - v(*wiper);
+                let dv_wb = v(*wiper) - v(*b);
+                let i_a = dv_aw / r_aw;
+                let i_b = dv_wb / r_wb;
                 branch_currents.insert(format!("{component_id}:a_w"), i_a);
                 branch_currents.insert(format!("{component_id}:w_b"), i_b);
                 branch_currents.insert(component_id.clone(), i_a);
+                component_states.insert(
+                    component_id.clone(),
+                    ComponentOperatingState::Potentiometer {
+                        current_aw_a: i_a,
+                        current_wb_a: i_b,
+                        power_w: dv_aw * i_a + dv_wb * i_b,
+                    },
+                );
             }
             CompiledElement::IdealVoltageSource {
                 component_id,
+                pos,
+                neg,
                 vsrc_idx,
                 ..
             } => {
-                // Positive current = delivered out of `pos` terminal into external circuit
-                branch_currents.insert(component_id.clone(), -step.vsrc_currents[*vsrc_idx]);
+                let delivered = -step.vsrc_currents[*vsrc_idx];
+                let dv = v(*pos) - v(*neg);
+                branch_currents.insert(component_id.clone(), delivered);
+                component_states.insert(
+                    component_id.clone(),
+                    ComponentOperatingState::VoltageSource {
+                        voltage_v: dv,
+                        delivered_current_a: delivered,
+                        power_w: dv * delivered,
+                    },
+                );
             }
             CompiledElement::PracticalVoltageSource {
                 component_id,
+                pos,
+                neg,
                 vsrc_idx,
                 ..
             } => {
-                branch_currents.insert(component_id.clone(), -step.vsrc_currents[*vsrc_idx]);
+                let delivered = -step.vsrc_currents[*vsrc_idx];
+                let dv = v(*pos) - v(*neg);
+                branch_currents.insert(component_id.clone(), delivered);
+                component_states.insert(
+                    component_id.clone(),
+                    ComponentOperatingState::VoltageSource {
+                        voltage_v: dv,
+                        delivered_current_a: delivered,
+                        power_w: dv * delivered,
+                    },
+                );
             }
             CompiledElement::CurrentSource {
                 component_id,
+                pos,
+                neg,
                 current_a,
-                ..
             } => {
+                let dv = v(*pos) - v(*neg);
                 branch_currents.insert(component_id.clone(), *current_a);
+                component_states.insert(
+                    component_id.clone(),
+                    ComponentOperatingState::CurrentSource {
+                        current_a: *current_a,
+                        voltage_drop_v: dv,
+                    },
+                );
             }
             CompiledElement::Capacitor {
                 component_id,
                 pos,
                 neg,
+                capacitance_f,
                 ..
             } => {
-                if let Some(comp) = cap_companions.get(component_id) {
-                    let v_c = v(*pos) - v(*neg);
-                    branch_currents.insert(component_id.clone(), comp.g_eq * v_c - comp.i_eq);
+                let v_c = v(*pos) - v(*neg);
+                let i_c = if let Some(comp) = cap_companions.get(component_id) {
+                    comp.g_eq * v_c - comp.i_eq
                 } else {
-                    branch_currents.insert(component_id.clone(), 0.0);
-                }
+                    0.0
+                };
+                branch_currents.insert(component_id.clone(), i_c);
+                component_states.insert(
+                    component_id.clone(),
+                    ComponentOperatingState::Capacitor {
+                        voltage_v: v_c,
+                        current_a: i_c,
+                        energy_j: 0.5 * capacitance_f * v_c * v_c,
+                    },
+                );
             }
             CompiledElement::Switch {
                 component_id,
@@ -527,6 +651,7 @@ pub(crate) fn extract_results(
                 b,
                 closed,
                 r_on_ohms,
+                is_push_button,
             } => {
                 let i = if *closed {
                     (v(*a) - v(*b)) / r_on_ohms
@@ -534,6 +659,18 @@ pub(crate) fn extract_results(
                     0.0
                 };
                 branch_currents.insert(component_id.clone(), i);
+                let state = if *is_push_button {
+                    ComponentOperatingState::PushButton {
+                        pressed: *closed,
+                        current_a: i,
+                    }
+                } else {
+                    ComponentOperatingState::Switch {
+                        closed: *closed,
+                        current_a: i,
+                    }
+                };
+                component_states.insert(component_id.clone(), state);
             }
             CompiledElement::Diode {
                 component_id,
@@ -541,14 +678,41 @@ pub(crate) fn extract_results(
                 cathode,
                 internal_node,
                 params,
+                is_led,
             } => {
+                let dv = v(*anode) - v(*cathode);
+                let j_pos = if params.rs_ohms > 0.0 {
+                    *internal_node
+                } else {
+                    *anode
+                };
+                let vj = v(j_pos) - v(*cathode);
                 let i = if params.rs_ohms > 0.0 {
                     (v(*anode) - v(*internal_node)) / params.rs_ohms
                 } else {
-                    let vj = v(*anode) - v(*cathode);
                     evaluate_junction(params, vj).current_a
                 };
+                let conducting = i > 1e-6;
+                let power_w = dv * i;
                 branch_currents.insert(component_id.clone(), i);
+                let state = if *is_led {
+                    ComponentOperatingState::Led {
+                        voltage_v: dv,
+                        junction_voltage_v: vj,
+                        current_a: i,
+                        conducting,
+                        power_w,
+                    }
+                } else {
+                    ComponentOperatingState::Diode {
+                        voltage_v: dv,
+                        junction_voltage_v: vj,
+                        current_a: i,
+                        conducting,
+                        power_w,
+                    }
+                };
+                component_states.insert(component_id.clone(), state);
             }
             CompiledElement::ResistiveWire {
                 wire_id,
@@ -566,7 +730,12 @@ pub(crate) fn extract_results(
         }
     }
 
-    (terminal_voltages, branch_currents, wire_currents)
+    ExtractedResults {
+        terminal_voltages,
+        branch_currents,
+        wire_currents,
+        component_states,
+    }
 }
 
 /// Solves DC operating point for the authoritative `CircuitGraph`.
@@ -575,17 +744,17 @@ pub fn solve_dc(graph: &CircuitGraph, config: &SolverConfig) -> DcSolution {
     let compiled = compile_graph(graph, CompilationMode::Dc);
     let empty_caps = BTreeMap::new();
     let step = solve_compiled(&compiled, &empty_caps, None, config);
-    let (terminal_voltages, branch_currents, wire_currents) =
-        extract_results(&compiled, &step, &empty_caps);
+    let extracted = extract_results(&compiled, &step, &empty_caps);
 
     DcSolution {
         converged: step.converged,
         newton_iterations: step.newton_iterations,
         max_residual: step.max_residual,
         node_voltages: step.node_voltages,
-        terminal_voltages,
-        branch_currents,
-        wire_currents,
+        terminal_voltages: extracted.terminal_voltages,
+        branch_currents: extracted.branch_currents,
+        wire_currents: extracted.wire_currents,
+        component_states: extracted.component_states,
         diode_junction_voltages: step.diode_junction_voltages,
         diagnostics: step.diagnostics,
     }
@@ -691,6 +860,7 @@ pub fn verify_kcl_kvl(graph: &CircuitGraph, sol: &DcSolution) -> KclKvlReport {
                 b,
                 closed,
                 r_on_ohms,
+                ..
             } => {
                 let i = sol.branch_currents[component_id];
                 add_kcl(*a, *b, i);
@@ -704,6 +874,7 @@ pub fn verify_kcl_kvl(graph: &CircuitGraph, sol: &DcSolution) -> KclKvlReport {
                 cathode,
                 internal_node,
                 params,
+                ..
             } => {
                 let i_d = sol.branch_currents[component_id];
                 if params.rs_ohms > 0.0 {
