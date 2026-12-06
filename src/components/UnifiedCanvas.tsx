@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Maximize2, Minus, Plus } from 'lucide-react';
 import { BenchWire, BOARD_ORIGINS, IPEM_RECT } from '../engine/netlist';
 import { SimFaultState, SimResult } from '../engine/types';
 import { BreadboardGroup, BB_W, BB_H, bbHoleXY } from './BreadboardSvg';
@@ -167,38 +168,115 @@ export const UnifiedCanvas: React.FC<UnifiedCanvasProps> = ({
     startVb: ViewBoxRect;
   }>({ active: false, moved: false, startClientX: 0, startClientY: 0, startVb: ZONE_BOXES.all });
 
+  const touchRef = useRef<{
+    mode: 'none' | 'pan' | 'pinch';
+    startX: number;
+    startY: number;
+    startDist: number;
+    midWorldX: number;
+    midWorldY: number;
+    startVb: ViewBoxRect;
+  }>({
+    mode: 'none',
+    startX: 0,
+    startY: 0,
+    startDist: 0,
+    midWorldX: 0,
+    midWorldY: 0,
+    startVb: ZONE_BOXES.all,
+  });
+
   useEffect(() => {
     setVb(ZONE_BOXES[zoomZone]);
   }, [zoomZone, zoomResetSeq]);
 
-  const toWorldXY = (clientX: number, clientY: number) => {
-    if (!svgRef.current) return { x: 0, y: 0 };
-    const rect = svgRef.current.getBoundingClientRect();
-    return {
-      x: vb.x + ((clientX - rect.left) / rect.width) * vb.w,
-      y: vb.y + ((clientY - rect.top) / rect.height) * vb.h,
-    };
-  };
-
-  const handleWheel = (e: React.WheelEvent<SVGSVGElement>) => {
-    e.preventDefault();
-    const svg = svgRef.current;
-    if (!svg) return;
-    const rect = svg.getBoundingClientRect();
-    const mx = (e.clientX - rect.left) / rect.width;
-    const my = (e.clientY - rect.top) / rect.height;
-    const scale = e.deltaY > 0 ? 1.12 : 0.89;
-    setVb((prev) => {
-      const nw = Math.max(420, Math.min(2900, prev.w * scale));
-      const nh = nw * (prev.h / prev.w);
+  const toWorldXY = useCallback(
+    (clientX: number, clientY: number) => {
+      const svg = svgRef.current;
+      if (!svg) return { x: 0, y: 0 };
+      const ctm = svg.getScreenCTM();
+      if (ctm) {
+        const pt = svg.createSVGPoint();
+        pt.x = clientX;
+        pt.y = clientY;
+        const mapped = pt.matrixTransform(ctm.inverse());
+        return { x: mapped.x, y: mapped.y };
+      }
+      const rect = svg.getBoundingClientRect();
       return {
-        x: prev.x + (prev.w - nw) * mx,
-        y: prev.y + (prev.h - nh) * my,
+        x: vb.x + ((clientX - rect.left) / rect.width) * vb.w,
+        y: vb.y + ((clientY - rect.top) / rect.height) * vb.h,
+      };
+    },
+    [vb]
+  );
+
+  const zoomAt = useCallback((factor: number, clientX?: number, clientY?: number) => {
+    const svg = svgRef.current;
+    setVb((prev) => {
+      const nw = Math.max(240, Math.min(3200, prev.w * factor));
+      const actualFactor = nw / prev.w;
+      const nh = prev.h * actualFactor;
+
+      let anchorX = prev.x + prev.w / 2;
+      let anchorY = prev.y + prev.h / 2;
+
+      if (svg && clientX !== undefined && clientY !== undefined) {
+        const ctm = svg.getScreenCTM();
+        if (ctm) {
+          const pt = svg.createSVGPoint();
+          pt.x = clientX;
+          pt.y = clientY;
+          const world = pt.matrixTransform(ctm.inverse());
+          anchorX = world.x;
+          anchorY = world.y;
+        }
+      }
+
+      const relX = (anchorX - prev.x) / prev.w;
+      const relY = (anchorY - prev.y) / prev.h;
+      return {
+        x: anchorX - relX * nw,
+        y: anchorY - relY * nh,
         w: nw,
         h: nh,
       };
     });
-  };
+  }, []);
+
+  // Native non-passive wheel listener handles mouse wheel + laptop trackpad pinch reliably across all browsers
+  useEffect(() => {
+    const svg = svgRef.current;
+    if (!svg) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const rawDelta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+      if (rawDelta === 0) return;
+      const intensity = e.ctrlKey ? 0.012 : 0.0018;
+      const step = Math.min(0.32, Math.abs(rawDelta) * intensity + 0.06);
+      const factor = rawDelta > 0 ? 1 + step : 1 / (1 + step);
+      zoomAt(factor, e.clientX, e.clientY);
+    };
+    svg.addEventListener('wheel', onWheel, { passive: false });
+    return () => svg.removeEventListener('wheel', onWheel);
+  }, [zoomAt]);
+
+  // Keyboard shortcuts + / - / 0 for accessible zooming without scroll wheel
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.key === '=' || e.key === '+') {
+        zoomAt(0.78);
+      } else if (e.key === '-' || e.key === '_') {
+        zoomAt(1.28);
+      } else if (e.key === '0') {
+        setVb(ZONE_BOXES.all);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [zoomAt]);
 
   const handleMouseDown = (e: React.MouseEvent<SVGSVGElement>) => {
     if (e.button !== 0) return;
@@ -222,17 +300,83 @@ export const UnifiedCanvas: React.FC<UnifiedCanvasProps> = ({
       dragRef.current.moved = true;
     }
     const rect = svgRef.current.getBoundingClientRect();
-    const scaleX = dragRef.current.startVb.w / rect.width;
-    const scaleY = dragRef.current.startVb.h / rect.height;
+    // Preserve exact SVG meet scaling so panning matches mouse 1:1 on any aspect ratio
+    const pxScale = Math.max(
+      dragRef.current.startVb.w / Math.max(1, rect.width),
+      dragRef.current.startVb.h / Math.max(1, rect.height)
+    );
     setVb({
       ...dragRef.current.startVb,
-      x: dragRef.current.startVb.x - dxPx * scaleX,
-      y: dragRef.current.startVb.y - dyPx * scaleY,
+      x: dragRef.current.startVb.x - dxPx * pxScale,
+      y: dragRef.current.startVb.y - dyPx * pxScale,
     });
   };
 
   const handleMouseUp = () => {
     dragRef.current.active = false;
+  };
+
+  const handleTouchStart = (e: React.TouchEvent<SVGSVGElement>) => {
+    if (e.touches.length === 1) {
+      touchRef.current = {
+        ...touchRef.current,
+        mode: 'pan',
+        startX: e.touches[0].clientX,
+        startY: e.touches[0].clientY,
+        startVb: vb,
+      };
+    } else if (e.touches.length === 2) {
+      const t1 = e.touches[0];
+      const t2 = e.touches[1];
+      const dist = Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+      const mid = toWorldXY((t1.clientX + t2.clientX) / 2, (t1.clientY + t2.clientY) / 2);
+      touchRef.current = {
+        ...touchRef.current,
+        mode: 'pinch',
+        startDist: Math.max(10, dist),
+        midWorldX: mid.x,
+        midWorldY: mid.y,
+        startVb: vb,
+      };
+    }
+  };
+
+  const handleTouchMove = (e: React.TouchEvent<SVGSVGElement>) => {
+    const svg = svgRef.current;
+    if (!svg) return;
+    const rect = svg.getBoundingClientRect();
+    if (e.touches.length === 1 && touchRef.current.mode === 'pan') {
+      const dxPx = e.touches[0].clientX - touchRef.current.startX;
+      const dyPx = e.touches[0].clientY - touchRef.current.startY;
+      const pxScale = Math.max(
+        touchRef.current.startVb.w / Math.max(1, rect.width),
+        touchRef.current.startVb.h / Math.max(1, rect.height)
+      );
+      setVb({
+        ...touchRef.current.startVb,
+        x: touchRef.current.startVb.x - dxPx * pxScale,
+        y: touchRef.current.startVb.y - dyPx * pxScale,
+      });
+    } else if (e.touches.length === 2 && touchRef.current.mode === 'pinch') {
+      const t1 = e.touches[0];
+      const t2 = e.touches[1];
+      const dist = Math.max(10, Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY));
+      const scale = touchRef.current.startDist / dist;
+      const nw = Math.max(240, Math.min(3200, touchRef.current.startVb.w * scale));
+      const nh = touchRef.current.startVb.h * (nw / touchRef.current.startVb.w);
+      const relX = (touchRef.current.midWorldX - touchRef.current.startVb.x) / touchRef.current.startVb.w;
+      const relY = (touchRef.current.midWorldY - touchRef.current.startVb.y) / touchRef.current.startVb.h;
+      setVb({
+        x: touchRef.current.midWorldX - relX * nw,
+        y: touchRef.current.midWorldY - relY * nh,
+        w: nw,
+        h: nh,
+      });
+    }
+  };
+
+  const handleTouchEnd = () => {
+    touchRef.current.mode = 'none';
   };
 
   const pickPart = (part: PartId) => (e: React.MouseEvent) => {
@@ -305,21 +449,22 @@ export const UnifiedCanvas: React.FC<UnifiedCanvasProps> = ({
     return false;
   };
 
+  const zoomPct = Math.round((ZONE_BOXES.all.w / vb.w) * 100);
+
   return (
-    <svg
-      ref={svgRef}
-      viewBox={`${vb.x} ${vb.y} ${vb.w} ${vb.h}`}
-      className="cad-grid h-full w-full select-none cursor-grab active:cursor-grabbing"
-      onWheel={handleWheel}
-      onMouseDown={handleMouseDown}
-      onMouseMove={handleMouseMove}
-      onMouseUp={handleMouseUp}
-    >
-      <defs>
-        <filter id="softShadow" x="-10%" y="-10%" width="120%" height="125%">
-          <feDropShadow dx="0" dy="2.5" stdDeviation="3.5" floodColor="#0f172a" floodOpacity="0.08" />
-        </filter>
-      </defs>
+    <div className="relative h-full w-full overflow-hidden">
+      <svg
+        ref={svgRef}
+        viewBox={`${vb.x} ${vb.y} ${vb.w} ${vb.h}`}
+        textRendering="geometricPrecision"
+        className="cad-grid h-full w-full touch-none select-none cursor-grab active:cursor-grabbing"
+        onMouseDown={handleMouseDown}
+        onMouseMove={handleMouseMove}
+        onMouseUp={handleMouseUp}
+        onTouchStart={handleTouchStart}
+        onTouchMove={handleTouchMove}
+        onTouchEnd={handleTouchEnd}
+      >
 
       {/* Transparent click backdrop to exit Spotlight Focus or Wire Selection */}
       <rect
@@ -416,7 +561,7 @@ export const UnifiedCanvas: React.FC<UnifiedCanvasProps> = ({
       </g>
 
       {/* DPST / SPST Rocker Switch */}
-      <g onClick={pickPart('breaker')} className="cursor-pointer" filter="url(#softShadow)" style={litStyle(['breaker'])}>
+      <g onClick={pickPart('breaker')} className="cursor-pointer" style={litStyle(['breaker'])}>
         <rect
           x={200}
           y={112}
@@ -472,7 +617,7 @@ export const UnifiedCanvas: React.FC<UnifiedCanvasProps> = ({
       </g>
 
       {/* Dual WAGO 221-413 Split Blocks */}
-      <g onClick={pickPart('wago')} className="cursor-pointer" filter="url(#softShadow)" style={litStyle(['wago'])}>
+      <g onClick={pickPart('wago')} className="cursor-pointer" style={litStyle(['wago'])}>
         <rect x={398} y={112} width={90} height={54} rx={7} fill="#ffffff" stroke={selectedPart === 'wago' ? '#0284c7' : state.wagoConnected ? '#ea580c' : '#dc2626'} strokeWidth={selectedPart === 'wago' ? 2.6 : 1.6} />
         <rect x={410} y={118} width={66} height={14} rx={3} fill={state.wagoConnected ? '#fb923c' : '#fecaca'} />
         <text x={443} y={128} textAnchor="middle" fill="#7c2d12" fontSize="8.5" fontWeight="800">WAGO L (3-WAY)</text>
@@ -509,7 +654,7 @@ export const UnifiedCanvas: React.FC<UnifiedCanvasProps> = ({
       </g>
 
       {/* Internal 230V Outlet */}
-      <g onClick={pickPart('wago')} className="cursor-pointer" filter="url(#softShadow)" style={litStyle(['wago', 'avidus'])}>
+      <g onClick={pickPart('wago')} className="cursor-pointer" style={litStyle(['wago', 'avidus'])}>
         <rect x={342} y={435} width={146} height={75} rx={8} fill="#ffffff" stroke="#cbd5e1" strokeWidth={1.4} />
         <text x={415} y={454} textAnchor="middle" fill="#0f172a" fontSize="10" fontWeight="700">INTERNAL 230V OUTLET</text>
         <text x={415} y={468} textAnchor="middle" fill={wagoFed ? '#15803d' : '#64748b'} fontSize="9" fontFamily="monospace">
@@ -837,7 +982,7 @@ export const UnifiedCanvas: React.FC<UnifiedCanvasProps> = ({
       })}
 
       {/* 3x TRS Jacks */}
-      <g onClick={pickPart('trs_jacks')} className="cursor-pointer" filter="url(#softShadow)" style={litStyle(['trs_jacks'])}>
+      <g onClick={pickPart('trs_jacks')} className="cursor-pointer" style={litStyle(['trs_jacks'])}>
         <rect x={1330} y={866} width={140} height={292} rx={10} fill="#ffffff" stroke={selectedPart === 'trs_jacks' ? '#0284c7' : !state.trsSleevesIsolated ? '#dc2626' : '#cbd5e1'} strokeWidth={selectedPart === 'trs_jacks' || !state.trsSleevesIsolated ? 2.6 : 1.4} />
         <text x={1400} y={886} textAnchor="middle" fill="#0f172a" fontSize="10" fontWeight="700">3.5mm TRS JACKS</text>
         {!state.trsSleevesIsolated && (
@@ -881,7 +1026,7 @@ export const UnifiedCanvas: React.FC<UnifiedCanvasProps> = ({
       </text>
 
       {/* DIN Breakers CB1 & CB2 */}
-      <g filter="url(#softShadow)" style={litStyle(['loads'])}>
+      <g style={litStyle(['loads'])}>
         <rect x={1740} y={880} width={76} height={58} rx={6} fill="#ffffff" stroke="#cbd5e1" strokeWidth={1.5} />
         <text x={1778} y={899} textAnchor="middle" fill="#0f172a" fontSize="10" fontWeight="800">CB1 10A</text>
         <rect x={1758} y={908} width={40} height={18} rx={3} fill={state.loadPreset === 'fan' || state.loadPreset === 'both' ? '#16a34a' : '#94a3b8'} />
@@ -969,5 +1114,41 @@ export const UnifiedCanvas: React.FC<UnifiedCanvasProps> = ({
         </g>
       )}
     </svg>
+
+    {/* Crisp Always-Available Floating Zoom Controls (+ / - / Fit) */}
+    <div className="pointer-events-auto absolute bottom-4 right-4 z-30 flex items-center gap-1 rounded-xl border border-slate-300 bg-white/95 p-1 shadow-lg backdrop-blur">
+      <button
+        onClick={() => zoomAt(0.76)}
+        className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-700 hover:bg-slate-100 hover:text-slate-900"
+        title="Zoom In (+)"
+        aria-label="Zoom In"
+      >
+        <Plus className="h-4 w-4" />
+      </button>
+      <button
+        onClick={() => setVb(ZONE_BOXES.all)}
+        className="min-w-[46px] rounded-md px-1.5 py-1 text-center font-mono text-[11px] font-bold text-slate-700 hover:bg-slate-100"
+        title="Reset to 100% Fit All (0)"
+      >
+        {zoomPct}%
+      </button>
+      <button
+        onClick={() => zoomAt(1.32)}
+        className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-700 hover:bg-slate-100 hover:text-slate-900"
+        title="Zoom Out (-)"
+        aria-label="Zoom Out"
+      >
+        <Minus className="h-4 w-4" />
+      </button>
+      <div className="mx-0.5 h-4 w-px bg-slate-200" />
+      <button
+        onClick={() => setVb(ZONE_BOXES.all)}
+        className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 hover:text-slate-900"
+        title="Fit whole circuit"
+      >
+        <Maximize2 className="h-3 w-3" /> Fit
+      </button>
+    </div>
+  </div>
   );
 };

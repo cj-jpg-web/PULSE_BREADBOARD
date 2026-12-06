@@ -54,7 +54,9 @@ export const WallOutletAndPlug: React.FC<{
   const slideOffset = pluggedIn ? 0 : 20;
 
   return (
-    <g onClick={onClick} className="cursor-pointer" filter="url(#softShadow)">
+    <g onClick={onClick} className="cursor-pointer">
+      {/* Crisp multi-layer vector shadow avoids browser SVG filter raster blur */}
+      <rect x={21} y={99} width={68} height={146} rx={9} fill="#e2e8f0" opacity={0.55} />
       {/* Molded White Wall Receptacle Backplate */}
       <rect
         x={18}
@@ -147,7 +149,8 @@ export const TransformerVector: React.FC<{
   selected: boolean;
   onClick: (e: React.MouseEvent) => void;
 }> = ({ state, res, selected, onClick }) => (
-  <g onClick={onClick} className="cursor-pointer" filter="url(#softShadow)">
+  <g onClick={onClick} className="cursor-pointer">
+    <rect x={609} y={109} width={216} height={110} rx={10} fill="#e2e8f0" opacity={0.55} />
     <rect
       x={606}
       y={106}
@@ -222,7 +225,8 @@ export const AvidusUpsVector: React.FC<{
   selected: boolean;
   onClick: (e: React.MouseEvent) => void;
 }> = ({ state, wagoFed, selected, onClick }) => (
-  <g onClick={onClick} className="cursor-pointer" filter="url(#softShadow)">
+  <g onClick={onClick} className="cursor-pointer">
+    <rect x={269} y={745} width={234} height={186} rx={12} fill="#e2e8f0" opacity={0.55} />
     <rect
       x={266}
       y={742}
@@ -297,7 +301,8 @@ export const IpemPlusVectorPcb: React.FC<{
 
   return (
     <g>
-      <g onClick={onClickIpem} className="cursor-pointer" filter="url(#softShadow)">
+      <g onClick={onClickIpem} className="cursor-pointer">
+        <rect x={px + 4} y={py + 4} width={pw} height={ph} rx={10} fill="#cbd5e1" opacity={0.5} />
         {/* PCB Outer Green Solder Mask Substrate */}
         <rect
           x={px}
@@ -547,8 +552,8 @@ export const Stage3UtilityAndLoads: React.FC<{
           onSelectPart('loads');
         }}
         className="cursor-pointer"
-        filter="url(#softShadow)"
       >
+        <rect x={1495} y={883} width={72} height={290} rx={8} fill="#e2e8f0" opacity={0.55} />
         <rect x={1492} y={880} width={72} height={290} rx={8} fill="#f8fafc" stroke="#94a3b8" strokeWidth={1.5} />
         <text x={1528} y={902} textAnchor="middle" fill="#0f172a" fontSize="8.5" fontWeight="800">
           UTILITY
@@ -609,7 +614,7 @@ export const Stage3UtilityAndLoads: React.FC<{
       </g>
 
       {/* Animated Vector Loads: Electric Fan & Electric Kettle */}
-      <g filter="url(#softShadow)">
+      <g>
         <g
           onClick={(e) => {
             e.stopPropagation();
