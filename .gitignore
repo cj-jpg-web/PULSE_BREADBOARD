@@ -8,6 +8,11 @@ node_modules/
 dist/
 dist-ssr/
 
+# Rust & WASM Build Output
+target/
+pkg/
+src/platform/sim/wasm-pkg/
+
 # Local Environment & Editor
 .env
 .env.*

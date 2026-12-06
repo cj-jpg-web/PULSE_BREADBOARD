@@ -1,0 +1,9 @@
+[package]
+name = "circuit-core"
+version = "0.1.0"
+edition = "2021"
+description = "Authoritative electrical graph, MNA solver, fault/thermal, and SPICE exporter core (M1.1 scaffold)"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
