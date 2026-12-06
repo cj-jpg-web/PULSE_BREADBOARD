@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronUp,
+  Cpu,
   Gauge,
   Waves,
 } from 'lucide-react';
@@ -20,8 +21,11 @@ import type { TerminalEndpoint } from '../editor/StudioCanvas';
 import { formatCurrentCompact } from '../editor/vizMath';
 import { MultimeterPanel } from './MultimeterPanel';
 import { OscilloscopePanel } from './OscilloscopePanel';
+import { PulsePeripheralsPanel } from './PulsePeripheralsPanel';
+import { isPulseV4Project } from '../pulse/defaultPulseProject';
+import type { PulsePeripheralTelemetry } from '../pulse/pulseTelemetryTypes';
 
-export type InstrumentTab = 'multimeter' | 'oscilloscope' | 'diagnostics';
+export type InstrumentTab = 'pulse' | 'multimeter' | 'oscilloscope' | 'diagnostics';
 
 interface InstrumentsDockProps {
   open: boolean;
@@ -75,6 +79,12 @@ interface InstrumentsDockProps {
   onStep: () => void;
   onRunFixedBatch: (steps: number) => void;
   onReset: () => void;
+
+  // PULSE v4 peripheral telemetry
+  pulseTelemetry?: PulsePeripheralTelemetry | null;
+  onTriggerPulseButton?: (role: 'up' | 'select' | 'down', pressed: boolean) => void;
+  hasLatchedBurn?: boolean;
+  onRepairBurned?: () => void;
 }
 
 export const InstrumentsDock: React.FC<InstrumentsDockProps> = ({
@@ -122,7 +132,12 @@ export const InstrumentsDock: React.FC<InstrumentsDockProps> = ({
   onStep,
   onRunFixedBatch,
   onReset,
+  pulseTelemetry,
+  onTriggerPulseButton,
+  hasLatchedBurn = false,
+  onRepairBurned,
 }) => {
+  const isPulseBench = isPulseV4Project(project);
   const startResize = (e: React.MouseEvent) => {
     e.preventDefault();
     const startY = e.clientY;
@@ -154,6 +169,23 @@ export const InstrumentsDock: React.FC<InstrumentsDockProps> = ({
       )}
       <div className="flex items-center justify-between border-b border-slate-200 bg-slate-50 px-3 py-1">
         <div className="flex items-center gap-1">
+          {isPulseBench && (
+            <button
+              type="button"
+              data-testid="tab-pulse-monitor"
+              onClick={() => {
+                if (!open) onToggleOpen();
+                onChangeTab('pulse');
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-bold ${
+                open && activeTab === 'pulse'
+                  ? 'bg-emerald-700 text-white'
+                  : 'text-emerald-800 hover:bg-emerald-100'
+              }`}
+            >
+              <Cpu className="h-3.5 w-3.5" /> PULSE Monitor
+            </button>
+          )}
           <button
             type="button"
             data-testid="tab-multimeter"
@@ -221,6 +253,16 @@ export const InstrumentsDock: React.FC<InstrumentsDockProps> = ({
 
       {open && (
         <div style={{ height: heightPx }} className="overflow-y-auto">
+          {activeTab === 'pulse' && pulseTelemetry && (
+            <PulsePeripheralsPanel
+              telemetry={pulseTelemetry}
+              simStatus={simStatus}
+              onTriggerButton={onTriggerPulseButton ?? (() => undefined)}
+              hasLatchedBurn={hasLatchedBurn}
+              onRepairBurned={onRepairBurned ?? (() => undefined)}
+            />
+          )}
+
           {activeTab === 'multimeter' && (
             <MultimeterPanel
               project={project}

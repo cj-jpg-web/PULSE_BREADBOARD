@@ -20,6 +20,11 @@ import {
   isPulseV4Project,
 } from '../pulse/defaultPulseProject';
 import {
+  INITIAL_PULSE_UI_STATE,
+  evaluatePulsePeripherals,
+  type PulseUiState,
+} from '../pulse/peripheralRuntime';
+import {
   getDefaultBreadboardProfile,
   isBreadboardDefinition,
   reconcileProjectMounts,
@@ -209,6 +214,8 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
   const [ch2Terminal, setCh2Terminal] = useState<string>('');
   const [waveformRevision, setWaveformRevision] = useState(0);
   const waveformBufferRef = useRef<WaveformRingBuffer>(new WaveformRingBuffer(2000));
+  const recentSamplesRef = useRef<TransientSampleData[]>([]);
+  const pulseUiStateRef = useRef<PulseUiState>(INITIAL_PULSE_UI_STATE);
   const ch1Ref = useRef<string>('');
   const ch2Ref = useRef<string>('');
   ch1Ref.current = ch1Terminal;
@@ -216,6 +223,8 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
 
   const pushSamplesToScope = useCallback((samples: TransientSampleData[]) => {
     if (samples.length === 0) return;
+    const nextRecent = [...recentSamplesRef.current, ...samples];
+    recentSamplesRef.current = nextRecent.length > 48 ? nextRecent.slice(-48) : nextRecent;
     const pts = samples.map((s) => ({
       timeS: s.timeS,
       ch1V: ch1Ref.current ? (s.terminalVoltages[ch1Ref.current] ?? null) : null,
@@ -318,6 +327,7 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
     }
     try {
       waveformBufferRef.current.clear();
+      recentSamplesRef.current = [];
       setWaveformRevision((n) => n + 1);
       const res = await sharedSimClient.start({
         graph: compileResult.graph,
@@ -357,6 +367,7 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
       await sharedSimClient.stop().catch(() => undefined);
     }
     waveformBufferRef.current.clear();
+    recentSamplesRef.current = [];
     setWaveformRevision((n) => n + 1);
     setSimStatus('stopped');
     setDcSolution(null);
@@ -369,6 +380,7 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
     if (project.simulationSettings.mode === 'transient' && simStatus !== 'stopped') {
       try {
         waveformBufferRef.current.clear();
+        recentSamplesRef.current = [];
         const res = await sharedSimClient.reset();
         pushSamplesToScope([res.initialSample]);
         setTransientSample(res.initialSample);
@@ -770,6 +782,7 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
       return false;
     }
     waveformBufferRef.current.clear();
+    recentSamplesRef.current = [];
     const res = await sharedSimClient.start({
       graph: compileResult.graph,
       method: project.simulationSettings.integrationMethod ?? 'trapezoidal',
@@ -997,6 +1010,32 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
     [project.components]
   );
 
+  const pulseTelemetry = useMemo(() => {
+    if (!isPulseBench) return null;
+    const res = evaluatePulsePeripherals(
+      project,
+      terminalVoltages,
+      operatingStates,
+      recentSamplesRef.current,
+      pulseUiStateRef.current
+    );
+    pulseUiStateRef.current = res.nextUiState;
+    return res.telemetry;
+  }, [isPulseBench, project, terminalVoltages, operatingStates, waveformRevision]);
+
+  const handleTriggerPulseButton = useCallback(
+    (role: 'up' | 'select' | 'down', pressed: boolean) => {
+      const btn = project.components.find(
+        (c) =>
+          c.definitionId === 'pulse.tactile_btn' &&
+          String(c.parameters.buttonRole) === role
+      );
+      if (!btn) return;
+      handleUpdateComponentParam(btn.instanceId, 'pressed', pressed);
+    },
+    [project.components, handleUpdateComponentParam]
+  );
+
   const handleRepairBurned = useCallback(() => {
     setProject((prev) => {
       const next: CircuitProjectV1 = {
@@ -1103,6 +1142,7 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
         onNewProject={() => {
           void handleStop();
           setProject(createEmptyProject('Untitled Circuit'));
+          if (instrumentTab === 'pulse') setInstrumentTab('multimeter');
           setSelectedComponentId(null);
           setSelectedWireId(null);
           setWireStart(null);
@@ -1110,6 +1150,7 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
         onLoadPulsePreset={() => {
           void handleStop();
           setProject(createPulseV4DefaultProject());
+          setInstrumentTab('pulse');
           setSelectedComponentId(null);
           setSelectedWireId(null);
           setWireStart(null);
@@ -1180,6 +1221,7 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
           selectedComponentId={selectedComponentId}
           selectedWireId={selectedWireId}
           operatingStates={operatingStates}
+          pulseTelemetry={pulseTelemetry}
           showVoltageOverlay={showVoltageOverlay}
           terminalVoltages={terminalVoltages}
           wireCurrents={wireCurrents}
@@ -1342,6 +1384,10 @@ export const CircuitStudioShell: React.FC<CircuitStudioShellProps> = () => {
         onStep={() => void handleOscilloscopeStep()}
         onRunFixedBatch={(steps) => void handleOscilloscopeFixedBatch(steps)}
         onReset={() => void handleReset()}
+        pulseTelemetry={pulseTelemetry}
+        onTriggerPulseButton={handleTriggerPulseButton}
+        hasLatchedBurn={hasLatchedBurn}
+        onRepairBurned={handleRepairBurned}
       />
     </div>
   );
