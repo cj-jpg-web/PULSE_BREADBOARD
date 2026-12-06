@@ -1,0 +1,754 @@
+use crate::diode::{evaluate_junction, limit_junction_voltage};
+use crate::graph::{compile_graph, CircuitGraph, CompilationMode, CompiledCircuit, CompiledElement};
+use crate::linalg::{max_residual, solve_linear_system};
+use crate::types::{Diagnostic, DiagnosticCode, DiagnosticSeverity};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SolverConfig {
+    pub max_newton_iterations: usize,
+    pub abs_tol: f64,
+    pub rel_tol: f64,
+    pub residual_tol: f64,
+}
+
+impl Default for SolverConfig {
+    fn default() -> Self {
+        Self {
+            max_newton_iterations: 100,
+            abs_tol: 1e-9,
+            rel_tol: 1e-6,
+            residual_tol: 1e-9,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DcSolution {
+    pub converged: bool,
+    pub newton_iterations: usize,
+    pub max_residual: f64,
+    pub node_voltages: BTreeMap<usize, f64>,
+    pub terminal_voltages: BTreeMap<String, f64>,
+    pub branch_currents: BTreeMap<String, f64>,
+    pub wire_currents: BTreeMap<String, f64>,
+    pub diode_junction_voltages: BTreeMap<String, f64>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KclKvlReport {
+    pub max_kcl_error_a: f64,
+    pub max_kvl_error_v: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CapacitorCompanion {
+    pub g_eq: f64,
+    pub i_eq: f64,
+}
+
+pub(crate) struct MnaStepOutput {
+    pub converged: bool,
+    pub newton_iterations: usize,
+    pub max_residual: f64,
+    pub node_voltages: BTreeMap<usize, f64>,
+    pub vsrc_currents: Vec<f64>,
+    pub diode_junction_voltages: BTreeMap<String, f64>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Stamps conductive branch `g` between nodes `u` and `v` (Node 0 = Ground).
+#[inline]
+pub(crate) fn stamp_conductance(a: &mut [Vec<f64>], u: usize, v: usize, g: f64) {
+    if u > 0 {
+        a[u - 1][u - 1] += g;
+    }
+    if v > 0 {
+        a[v - 1][v - 1] += g;
+    }
+    if u > 0 && v > 0 {
+        a[u - 1][v - 1] -= g;
+        a[v - 1][u - 1] -= g;
+    }
+}
+
+/// Stamps independent current source `i` flowing from `from` to `to`.
+#[inline]
+pub(crate) fn stamp_current_source(b: &mut [f64], from: usize, to: usize, current: f64) {
+    if from > 0 {
+        b[from - 1] -= current;
+    }
+    if to > 0 {
+        b[to - 1] += current;
+    }
+}
+
+/// Stamps ideal voltage constraint `V(pos) - V(neg) = voltage` using augmented row/col `k`.
+#[inline]
+pub(crate) fn stamp_voltage_source(
+    a: &mut [Vec<f64>],
+    b: &mut [f64],
+    num_non_gnd: usize,
+    pos: usize,
+    neg: usize,
+    voltage: f64,
+    vsrc_idx: usize,
+) {
+    let k = num_non_gnd + vsrc_idx;
+    if pos > 0 {
+        a[pos - 1][k] += 1.0;
+        a[k][pos - 1] += 1.0;
+    }
+    if neg > 0 {
+        a[neg - 1][k] -= 1.0;
+        a[k][neg - 1] -= 1.0;
+    }
+    b[k] = voltage;
+}
+
+pub(crate) fn solve_compiled(
+    compiled: &CompiledCircuit,
+    cap_companions: &BTreeMap<String, CapacitorCompanion>,
+    initial_diode_vj: Option<&BTreeMap<String, f64>>,
+    config: &SolverConfig,
+) -> MnaStepOutput {
+    let mut diagnostics = compiled.diagnostics.clone();
+
+    if compiled.has_fatal_errors {
+        return MnaStepOutput {
+            converged: false,
+            newton_iterations: 0,
+            max_residual: f64::INFINITY,
+            node_voltages: BTreeMap::new(),
+            vsrc_currents: Vec::new(),
+            diode_junction_voltages: BTreeMap::new(),
+            diagnostics,
+        };
+    }
+
+    let num_non_gnd = compiled.num_nodes.saturating_sub(1);
+    let dim = num_non_gnd + compiled.num_vsrc;
+    if dim == 0 {
+        let mut node_voltages = BTreeMap::new();
+        node_voltages.insert(0, 0.0);
+        return MnaStepOutput {
+            converged: true,
+            newton_iterations: 1,
+            max_residual: 0.0,
+            node_voltages,
+            vsrc_currents: Vec::new(),
+            diode_junction_voltages: BTreeMap::new(),
+            diagnostics,
+        };
+    }
+
+    let mut diode_vj: BTreeMap<String, f64> = BTreeMap::new();
+    let mut has_diodes = false;
+    for el in &compiled.elements {
+        if let CompiledElement::Diode { component_id, .. } = el {
+            has_diodes = true;
+            let init_v = initial_diode_vj
+                .and_then(|m| m.get(component_id).copied())
+                .unwrap_or(0.0);
+            diode_vj.insert(component_id.clone(), init_v);
+        }
+    }
+
+    let mut prev_x = vec![0.0_f64; dim];
+    let max_iters = if has_diodes {
+        config.max_newton_iterations.max(1)
+    } else {
+        1
+    };
+
+    let mut final_x = vec![0.0_f64; dim];
+    let mut final_res = f64::INFINITY;
+    let mut converged = false;
+    let mut iterations_run = 0usize;
+
+    for iter in 1..=max_iters {
+        iterations_run = iter;
+        let mut a = vec![vec![0.0_f64; dim]; dim];
+        let mut b = vec![0.0_f64; dim];
+
+        for el in &compiled.elements {
+            match el {
+                CompiledElement::Resistor {
+                    a: na,
+                    b: nb,
+                    resistance_ohms,
+                    ..
+                } => {
+                    stamp_conductance(&mut a, *na, *nb, 1.0 / resistance_ohms);
+                }
+                CompiledElement::Potentiometer {
+                    a: na,
+                    wiper,
+                    b: nb,
+                    r_aw,
+                    r_wb,
+                    ..
+                } => {
+                    stamp_conductance(&mut a, *na, *wiper, 1.0 / r_aw);
+                    stamp_conductance(&mut a, *wiper, *nb, 1.0 / r_wb);
+                }
+                CompiledElement::IdealVoltageSource {
+                    pos,
+                    neg,
+                    voltage_v,
+                    vsrc_idx,
+                    ..
+                } => {
+                    stamp_voltage_source(&mut a, &mut b, num_non_gnd, *pos, *neg, *voltage_v, *vsrc_idx);
+                }
+                CompiledElement::PracticalVoltageSource {
+                    pos,
+                    neg,
+                    internal_node,
+                    voltage_v,
+                    internal_resistance_ohms,
+                    vsrc_idx,
+                    ..
+                } => {
+                    stamp_voltage_source(
+                        &mut a,
+                        &mut b,
+                        num_non_gnd,
+                        *internal_node,
+                        *neg,
+                        *voltage_v,
+                        *vsrc_idx,
+                    );
+                    stamp_conductance(&mut a, *internal_node, *pos, 1.0 / internal_resistance_ohms);
+                }
+                CompiledElement::CurrentSource {
+                    pos,
+                    neg,
+                    current_a,
+                    ..
+                } => {
+                    // Current flows out of `pos` into circuit, returning into `neg`
+                    stamp_current_source(&mut b, *neg, *pos, *current_a);
+                }
+                CompiledElement::Capacitor {
+                    component_id,
+                    pos,
+                    neg,
+                    ..
+                } => {
+                    if let Some(comp) = cap_companions.get(component_id) {
+                        stamp_conductance(&mut a, *pos, *neg, comp.g_eq);
+                        stamp_current_source(&mut b, *neg, *pos, comp.i_eq);
+                    }
+                }
+                CompiledElement::Switch {
+                    a: na,
+                    b: nb,
+                    closed,
+                    r_on_ohms,
+                    ..
+                } => {
+                    if *closed {
+                        stamp_conductance(&mut a, *na, *nb, 1.0 / r_on_ohms);
+                    }
+                }
+                CompiledElement::Diode {
+                    component_id,
+                    anode,
+                    cathode,
+                    internal_node,
+                    params,
+                } => {
+                    let vj = diode_vj[component_id];
+                    let eval = evaluate_junction(params, vj);
+                    let j_pos = if params.rs_ohms > 0.0 {
+                        stamp_conductance(&mut a, *anode, *internal_node, 1.0 / params.rs_ohms);
+                        *internal_node
+                    } else {
+                        // Tie unused internal node cleanly to anode when Rs == 0
+                        stamp_conductance(&mut a, *anode, *internal_node, 1.0);
+                        *anode
+                    };
+                    stamp_conductance(&mut a, j_pos, *cathode, eval.conductance_s);
+                    stamp_current_source(&mut b, j_pos, *cathode, eval.ieq_a);
+                }
+                CompiledElement::ResistiveWire {
+                    from,
+                    to,
+                    resistance_ohms,
+                    ..
+                } => {
+                    stamp_conductance(&mut a, *from, *to, 1.0 / resistance_ohms);
+                }
+                CompiledElement::CurrentProbeWire {
+                    from,
+                    to,
+                    vsrc_idx,
+                    ..
+                } => {
+                    stamp_voltage_source(&mut a, &mut b, num_non_gnd, *from, *to, 0.0, *vsrc_idx);
+                }
+            }
+        }
+
+        let x = match solve_linear_system(&a, &b) {
+            Ok(sol) => sol,
+            Err(err) => {
+                diagnostics.push(Diagnostic {
+                    code: DiagnosticCode::SingularMatrix,
+                    severity: DiagnosticSeverity::Error,
+                    message: err.to_string(),
+                    component_id: None,
+                    node_id: None,
+                });
+                return MnaStepOutput {
+                    converged: false,
+                    newton_iterations: iter,
+                    max_residual: f64::INFINITY,
+                    node_voltages: BTreeMap::new(),
+                    vsrc_currents: Vec::new(),
+                    diode_junction_voltages: diode_vj,
+                    diagnostics,
+                };
+            }
+        };
+
+        let linear_res = max_residual(&a, &x, &b);
+        final_x = x.clone();
+        final_res = linear_res;
+
+        if !has_diodes {
+            converged = linear_res <= config.residual_tol;
+            break;
+        }
+
+        // Update diode junction voltages with SPICE-style logarithmic step limiting
+        let mut max_step = 0.0_f64;
+        let mut max_clamp_diff = 0.0_f64;
+        let mut max_nl_kcl_err = 0.0_f64;
+
+        for (xi, px) in x.iter().zip(prev_x.iter()) {
+            let tol = config.abs_tol + config.rel_tol * xi.abs().max(px.abs());
+            let diff = (xi - px).abs();
+            if diff > tol && diff > max_step {
+                max_step = diff;
+            }
+        }
+
+        let node_v = |n: usize| -> f64 {
+            if n == 0 {
+                0.0
+            } else {
+                x[n - 1]
+            }
+        };
+
+        for el in &compiled.elements {
+            if let CompiledElement::Diode {
+                component_id,
+                anode,
+                cathode,
+                internal_node,
+                params,
+            } = el
+            {
+                let v_old = diode_vj[component_id];
+                let j_pos = if params.rs_ohms > 0.0 {
+                    *internal_node
+                } else {
+                    *anode
+                };
+                let v_raw = node_v(j_pos) - node_v(*cathode);
+                let v_next = limit_junction_voltage(v_raw, v_old, params);
+                let clamp_diff = (v_next - v_raw).abs();
+                if clamp_diff > max_clamp_diff {
+                    max_clamp_diff = clamp_diff;
+                }
+                let dv = (v_next - v_old).abs();
+                let tol = config.abs_tol + config.rel_tol * v_next.abs().max(v_old.abs());
+                if dv > tol && dv > max_step {
+                    max_step = dv;
+                }
+
+                // True nonlinear constitutive check: I_Rs == I_shockley(v_raw)
+                let eval_raw = evaluate_junction(params, v_raw);
+                if params.rs_ohms > 0.0 {
+                    let i_rs = (node_v(*anode) - node_v(*internal_node)) / params.rs_ohms;
+                    let kcl_err = (i_rs - eval_raw.current_a).abs();
+                    if kcl_err > max_nl_kcl_err {
+                        max_nl_kcl_err = kcl_err;
+                    }
+                } else {
+                    let eval_old = evaluate_junction(params, v_old);
+                    let cur_err = (eval_raw.current_a - eval_old.current_a).abs();
+                    if cur_err > max_nl_kcl_err {
+                        max_nl_kcl_err = cur_err;
+                    }
+                }
+
+                diode_vj.insert(component_id.clone(), v_next);
+            }
+        }
+
+        final_res = linear_res.max(max_nl_kcl_err);
+        prev_x = x;
+
+        if iter > 1
+            && max_step == 0.0
+            && max_clamp_diff <= config.abs_tol
+            && final_res <= config.residual_tol
+        {
+            converged = true;
+            break;
+        }
+    }
+
+    if !converged {
+        diagnostics.push(Diagnostic {
+            code: DiagnosticCode::NonConvergence,
+            severity: DiagnosticSeverity::Error,
+            message: format!(
+                "Newton-Raphson failed to converge within {iterations_run} iteration(s) (residual={final_res:.3e})."
+            ),
+            component_id: None,
+            node_id: None,
+        });
+    }
+
+    let mut node_voltages = BTreeMap::new();
+    node_voltages.insert(0, 0.0);
+    for n in 1..compiled.num_nodes {
+        node_voltages.insert(n, final_x[n - 1]);
+    }
+    let vsrc_currents = final_x[num_non_gnd..].to_vec();
+
+    MnaStepOutput {
+        converged,
+        newton_iterations: iterations_run,
+        max_residual: final_res,
+        node_voltages,
+        vsrc_currents,
+        diode_junction_voltages: diode_vj,
+        diagnostics,
+    }
+}
+
+pub(crate) fn extract_results(
+    compiled: &CompiledCircuit,
+    step: &MnaStepOutput,
+    cap_companions: &BTreeMap<String, CapacitorCompanion>,
+) -> (
+    BTreeMap<String, f64>,
+    BTreeMap<String, f64>,
+    BTreeMap<String, f64>,
+) {
+    let mut terminal_voltages = BTreeMap::new();
+    let mut branch_currents = BTreeMap::new();
+    let mut wire_currents = BTreeMap::new();
+
+    if !step.converged {
+        return (terminal_voltages, branch_currents, wire_currents);
+    }
+
+    let v = |n: usize| -> f64 { step.node_voltages.get(&n).copied().unwrap_or(0.0) };
+
+    for (term_key, &node) in &compiled.terminal_nodes {
+        terminal_voltages.insert(term_key.clone(), v(node));
+    }
+
+    for el in &compiled.elements {
+        match el {
+            CompiledElement::Resistor {
+                component_id,
+                a,
+                b,
+                resistance_ohms,
+            } => {
+                branch_currents.insert(component_id.clone(), (v(*a) - v(*b)) / resistance_ohms);
+            }
+            CompiledElement::Potentiometer {
+                component_id,
+                a,
+                wiper,
+                b,
+                r_aw,
+                r_wb,
+            } => {
+                // Report current entering pin `a` into pot
+                let i_a = (v(*a) - v(*wiper)) / r_aw;
+                let i_b = (v(*wiper) - v(*b)) / r_wb;
+                branch_currents.insert(format!("{component_id}:a_w"), i_a);
+                branch_currents.insert(format!("{component_id}:w_b"), i_b);
+                branch_currents.insert(component_id.clone(), i_a);
+            }
+            CompiledElement::IdealVoltageSource {
+                component_id,
+                vsrc_idx,
+                ..
+            } => {
+                // Positive current = delivered out of `pos` terminal into external circuit
+                branch_currents.insert(component_id.clone(), -step.vsrc_currents[*vsrc_idx]);
+            }
+            CompiledElement::PracticalVoltageSource {
+                component_id,
+                vsrc_idx,
+                ..
+            } => {
+                branch_currents.insert(component_id.clone(), -step.vsrc_currents[*vsrc_idx]);
+            }
+            CompiledElement::CurrentSource {
+                component_id,
+                current_a,
+                ..
+            } => {
+                branch_currents.insert(component_id.clone(), *current_a);
+            }
+            CompiledElement::Capacitor {
+                component_id,
+                pos,
+                neg,
+                ..
+            } => {
+                if let Some(comp) = cap_companions.get(component_id) {
+                    let v_c = v(*pos) - v(*neg);
+                    branch_currents.insert(component_id.clone(), comp.g_eq * v_c - comp.i_eq);
+                } else {
+                    branch_currents.insert(component_id.clone(), 0.0);
+                }
+            }
+            CompiledElement::Switch {
+                component_id,
+                a,
+                b,
+                closed,
+                r_on_ohms,
+            } => {
+                let i = if *closed {
+                    (v(*a) - v(*b)) / r_on_ohms
+                } else {
+                    0.0
+                };
+                branch_currents.insert(component_id.clone(), i);
+            }
+            CompiledElement::Diode {
+                component_id,
+                anode,
+                cathode,
+                internal_node,
+                params,
+            } => {
+                let i = if params.rs_ohms > 0.0 {
+                    (v(*anode) - v(*internal_node)) / params.rs_ohms
+                } else {
+                    let vj = v(*anode) - v(*cathode);
+                    evaluate_junction(params, vj).current_a
+                };
+                branch_currents.insert(component_id.clone(), i);
+            }
+            CompiledElement::ResistiveWire {
+                wire_id,
+                from,
+                to,
+                resistance_ohms,
+            } => {
+                wire_currents.insert(wire_id.clone(), (v(*from) - v(*to)) / resistance_ohms);
+            }
+            CompiledElement::CurrentProbeWire {
+                wire_id, vsrc_idx, ..
+            } => {
+                wire_currents.insert(wire_id.clone(), step.vsrc_currents[*vsrc_idx]);
+            }
+        }
+    }
+
+    (terminal_voltages, branch_currents, wire_currents)
+}
+
+/// Solves DC operating point for the authoritative `CircuitGraph`.
+/// Never silently returns unconverged iterations as valid.
+pub fn solve_dc(graph: &CircuitGraph, config: &SolverConfig) -> DcSolution {
+    let compiled = compile_graph(graph, CompilationMode::Dc);
+    let empty_caps = BTreeMap::new();
+    let step = solve_compiled(&compiled, &empty_caps, None, config);
+    let (terminal_voltages, branch_currents, wire_currents) =
+        extract_results(&compiled, &step, &empty_caps);
+
+    DcSolution {
+        converged: step.converged,
+        newton_iterations: step.newton_iterations,
+        max_residual: step.max_residual,
+        node_voltages: step.node_voltages,
+        terminal_voltages,
+        branch_currents,
+        wire_currents,
+        diode_junction_voltages: step.diode_junction_voltages,
+        diagnostics: step.diagnostics,
+    }
+}
+
+/// Independently verifies Kirchhoff's Current Law (at every non-ground node) and
+/// Kirchhoff's Voltage Law / branch constitutive equations on a converged DC solution.
+pub fn verify_kcl_kvl(graph: &CircuitGraph, sol: &DcSolution) -> KclKvlReport {
+    if !sol.converged {
+        return KclKvlReport {
+            max_kcl_error_a: f64::INFINITY,
+            max_kvl_error_v: f64::INFINITY,
+        };
+    }
+
+    let compiled = compile_graph(graph, CompilationMode::Dc);
+    let v = |n: usize| -> f64 { sol.node_voltages.get(&n).copied().unwrap_or(0.0) };
+
+    // Sum currents leaving each non-ground node
+    let mut kcl_sum = vec![0.0_f64; compiled.num_nodes];
+    let mut max_kvl_error_v = 0.0_f64;
+
+    let mut add_kcl = |from: usize, to: usize, current_from_to: f64| {
+        if from > 0 {
+            kcl_sum[from] += current_from_to;
+        }
+        if to > 0 {
+            kcl_sum[to] -= current_from_to;
+        }
+    };
+
+    for el in &compiled.elements {
+        match el {
+            CompiledElement::Resistor {
+                component_id,
+                a,
+                b,
+                resistance_ohms,
+            } => {
+                let i = sol.branch_currents[component_id];
+                add_kcl(*a, *b, i);
+                let err_v = ((v(*a) - v(*b)) - i * resistance_ohms).abs();
+                max_kvl_error_v = max_kvl_error_v.max(err_v);
+            }
+            CompiledElement::Potentiometer {
+                component_id,
+                a,
+                wiper,
+                b,
+                r_aw,
+                r_wb,
+            } => {
+                let i_aw = sol.branch_currents[&format!("{component_id}:a_w")];
+                let i_wb = sol.branch_currents[&format!("{component_id}:w_b")];
+                add_kcl(*a, *wiper, i_aw);
+                add_kcl(*wiper, *b, i_wb);
+                max_kvl_error_v = max_kvl_error_v.max(((v(*a) - v(*wiper)) - i_aw * r_aw).abs());
+                max_kvl_error_v = max_kvl_error_v.max(((v(*wiper) - v(*b)) - i_wb * r_wb).abs());
+            }
+            CompiledElement::IdealVoltageSource {
+                component_id,
+                pos,
+                neg,
+                voltage_v,
+                ..
+            } => {
+                let i_delivered = sol.branch_currents[component_id];
+                // Delivered out of pos => entering pos from external is -i_delivered
+                add_kcl(*neg, *pos, i_delivered);
+                max_kvl_error_v = max_kvl_error_v.max(((v(*pos) - v(*neg)) - voltage_v).abs());
+            }
+            CompiledElement::PracticalVoltageSource {
+                component_id,
+                pos,
+                neg,
+                internal_node,
+                voltage_v,
+                internal_resistance_ohms,
+                ..
+            } => {
+                let i_delivered = sol.branch_currents[component_id];
+                add_kcl(*neg, *internal_node, i_delivered);
+                let i_r = (v(*internal_node) - v(*pos)) / internal_resistance_ohms;
+                add_kcl(*internal_node, *pos, i_r);
+                max_kvl_error_v =
+                    max_kvl_error_v.max(((v(*internal_node) - v(*neg)) - voltage_v).abs());
+                let terminal_dv = v(*pos) - v(*neg);
+                let expected_dv = voltage_v - i_delivered * internal_resistance_ohms;
+                max_kvl_error_v = max_kvl_error_v.max((terminal_dv - expected_dv).abs());
+            }
+            CompiledElement::CurrentSource {
+                pos,
+                neg,
+                current_a,
+                ..
+            } => {
+                add_kcl(*neg, *pos, *current_a);
+            }
+            CompiledElement::Capacitor { .. } => {}
+            CompiledElement::Switch {
+                component_id,
+                a,
+                b,
+                closed,
+                r_on_ohms,
+            } => {
+                let i = sol.branch_currents[component_id];
+                add_kcl(*a, *b, i);
+                if *closed {
+                    max_kvl_error_v = max_kvl_error_v.max(((v(*a) - v(*b)) - i * r_on_ohms).abs());
+                }
+            }
+            CompiledElement::Diode {
+                component_id,
+                anode,
+                cathode,
+                internal_node,
+                params,
+            } => {
+                let i_d = sol.branch_currents[component_id];
+                if params.rs_ohms > 0.0 {
+                    add_kcl(*anode, *internal_node, i_d);
+                    let vj = v(*internal_node) - v(*cathode);
+                    let eval = evaluate_junction(params, vj);
+                    add_kcl(*internal_node, *cathode, eval.current_a);
+                    let v_expected = vj + i_d * params.rs_ohms;
+                    max_kvl_error_v =
+                        max_kvl_error_v.max(((v(*anode) - v(*cathode)) - v_expected).abs());
+                } else {
+                    let vj = v(*anode) - v(*cathode);
+                    let eval = evaluate_junction(params, vj);
+                    add_kcl(*anode, *cathode, eval.current_a);
+                }
+            }
+            CompiledElement::ResistiveWire {
+                wire_id,
+                from,
+                to,
+                resistance_ohms,
+            } => {
+                let i = sol.wire_currents[wire_id];
+                add_kcl(*from, *to, i);
+                max_kvl_error_v =
+                    max_kvl_error_v.max(((v(*from) - v(*to)) - i * resistance_ohms).abs());
+            }
+            CompiledElement::CurrentProbeWire {
+                wire_id, from, to, ..
+            } => {
+                let i = sol.wire_currents[wire_id];
+                add_kcl(*from, *to, i);
+                max_kvl_error_v = max_kvl_error_v.max((v(*from) - v(*to)).abs());
+            }
+        }
+    }
+
+    let max_kcl_error_a = kcl_sum
+        .iter()
+        .skip(1)
+        .map(|s| s.abs())
+        .fold(0.0_f64, f64::max);
+
+    KclKvlReport {
+        max_kcl_error_a,
+        max_kvl_error_v,
+    }
+}

@@ -33,7 +33,8 @@ mod tests {
         let info_str = engine_info_json();
         let info: serde_json::Value = serde_json::from_str(&info_str).unwrap();
         assert_eq!(info["engineName"], "pulse-circuit-core");
-        assert_eq!(info["stage"], "m1.1-scaffold");
+        assert_eq!(info["stage"], "m1.2-solver-core");
+        assert_eq!(info["mnaSolverReady"], true);
         assert_eq!(info["schemaVersion"], 1);
 
         let val_str = validate_project_envelope_json(

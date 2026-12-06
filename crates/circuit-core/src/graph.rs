@@ -1,0 +1,878 @@
+use crate::diode::DiodeModelParams;
+use crate::types::{Diagnostic, DiagnosticCode, DiagnosticSeverity, ModelFidelity};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalRef {
+    pub component_id: String,
+    pub pin_id: String,
+}
+
+impl TerminalRef {
+    pub fn new(component_id: impl Into<String>, pin_id: impl Into<String>) -> Self {
+        Self {
+            component_id: component_id.into(),
+            pin_id: pin_id.into(),
+        }
+    }
+
+    pub fn key(&self) -> String {
+        format!("{}:{}", self.component_id, self.pin_id)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BreadboardKind {
+    /// 400-point breadboard: 30 columns, continuous T-/T+/B+/B- rails.
+    Bb400,
+    /// 830-point breadboard: 63 columns, power rails split between cols 1..=30 and 31..=63.
+    Bb830,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WireKind {
+    /// Ideal copper wire merged via Union-Find into a single electrical node.
+    /// Does NOT allocate a 0V MNA branch variable (avoids redundant loop singularities).
+    Ideal,
+    /// Physical jumper/trace with explicit resistance R_wire (Ohms).
+    /// Current I_wire = (V_from - V_to) / R_wire is always uniquely identifiable.
+    Resistive { resistance_ohms: f64 },
+    /// Selective 0V ideal voltage-source branch adding an explicit MNA current unknown.
+    /// Fails with InconsistentVoltageConstraint if placed in a redundant ideal voltage loop.
+    CurrentProbe,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Wire {
+    pub id: String,
+    pub from: TerminalRef,
+    pub to: TerminalRef,
+    pub kind: WireKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ComponentKind {
+    Ground,
+    Breadboard {
+        kind: BreadboardKind,
+    },
+    Resistor {
+        resistance_ohms: f64,
+    },
+    Potentiometer {
+        total_resistance_ohms: f64,
+        /// Fractional wiper position in [0.0, 1.0]: 0.0 -> at pin "a", 1.0 -> at pin "b".
+        wiper_position: f64,
+        /// Minimum end-stop resistance (Ohms) to avoid singular 0-Ohm degenerate end positions.
+        end_resistance_ohms: f64,
+    },
+    VoltageSource {
+        voltage_v: f64,
+        internal_resistance_ohms: Option<f64>,
+    },
+    CurrentSource {
+        /// Current flowing out of `pos` (injected from `neg` to `pos`) in Amperes.
+        current_a: f64,
+    },
+    Capacitor {
+        capacitance_f: f64,
+        initial_voltage_v: f64,
+    },
+    SpstSwitch {
+        closed: bool,
+        r_on_ohms: f64,
+    },
+    PushButton {
+        pressed: bool,
+        r_on_ohms: f64,
+    },
+    Diode {
+        params: DiodeModelParams,
+    },
+    Led {
+        params: DiodeModelParams,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Component {
+    pub id: String,
+    pub kind: ComponentKind,
+}
+
+impl Component {
+    pub fn new(id: impl Into<String>, kind: ComponentKind) -> Self {
+        Self {
+            id: id.into(),
+            kind,
+        }
+    }
+
+    pub fn fidelity(&self) -> ModelFidelity {
+        match &self.kind {
+            ComponentKind::Ground
+            | ComponentKind::Breadboard { .. }
+            | ComponentKind::Resistor { .. }
+            | ComponentKind::Potentiometer { .. }
+            | ComponentKind::VoltageSource { .. }
+            | ComponentKind::CurrentSource { .. }
+            | ComponentKind::Capacitor { .. }
+            | ComponentKind::SpstSwitch { .. }
+            | ComponentKind::PushButton { .. } => ModelFidelity::Ideal,
+            ComponentKind::Diode { .. } | ComponentKind::Led { .. } => {
+                ModelFidelity::NonlinearElectrical
+            }
+        }
+    }
+
+    pub fn declared_pins(&self) -> Vec<&'static str> {
+        match &self.kind {
+            ComponentKind::Ground => vec!["gnd"],
+            ComponentKind::Breadboard { .. } => Vec::new(),
+            ComponentKind::Resistor { .. }
+            | ComponentKind::SpstSwitch { .. }
+            | ComponentKind::PushButton { .. } => vec!["a", "b"],
+            ComponentKind::Potentiometer { .. } => vec!["a", "wiper", "b"],
+            ComponentKind::VoltageSource { .. }
+            | ComponentKind::CurrentSource { .. }
+            | ComponentKind::Capacitor { .. } => vec!["pos", "neg"],
+            ComponentKind::Diode { .. } | ComponentKind::Led { .. } => vec!["anode", "cathode"],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CircuitGraph {
+    pub components: Vec<Component>,
+    pub wires: Vec<Wire>,
+}
+
+/// Maps a breadboard terminal pin ID (e.g., `"j:4"`, `"T+:14"`, `"a:35"`) to its internal
+/// conductive strip/rail group name, strictly by logical breadboard rules—never by visual proximity.
+pub fn breadboard_internal_group(
+    board_id: &str,
+    kind: BreadboardKind,
+    pin_id: &str,
+) -> Option<String> {
+    let mut parts = pin_id.split(':');
+    let row = parts.next()?;
+    let col_str = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let col: u32 = col_str.parse().ok()?;
+    let max_col = match kind {
+        BreadboardKind::Bb400 => 30,
+        BreadboardKind::Bb830 => 63,
+    };
+    if col < 1 || col > max_col {
+        return None;
+    }
+
+    match row {
+        "T-" | "T+" | "B+" | "B-" => match kind {
+            BreadboardKind::Bb400 => Some(format!("{board_id}:rail:{row}")),
+            BreadboardKind::Bb830 => {
+                let half = if col <= 30 { "L" } else { "R" };
+                Some(format!("{board_id}:rail:{row}:{half}"))
+            }
+        },
+        "j" | "i" | "h" | "g" | "f" => Some(format!("{board_id}:top:{col}")),
+        "e" | "d" | "c" | "b" | "a" => Some(format!("{board_id}:bot:{col}")),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Default)]
+struct UnionFind {
+    parent: HashMap<String, String>,
+}
+
+impl UnionFind {
+    fn find(&mut self, x: &str) -> String {
+        if !self.parent.contains_key(x) {
+            self.parent.insert(x.to_string(), x.to_string());
+            return x.to_string();
+        }
+        let mut root = x.to_string();
+        while let Some(p) = self.parent.get(&root) {
+            if p == &root {
+                break;
+            }
+            root = p.clone();
+        }
+        let mut cur = x.to_string();
+        while cur != root {
+            let nxt = self.parent.get(&cur).cloned().unwrap_or_else(|| root.clone());
+            self.parent.insert(cur, root.clone());
+            cur = nxt;
+        }
+        root
+    }
+
+    fn union(&mut self, a: &str, b: &str) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra != rb {
+            self.parent.insert(ra, rb);
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum CompiledElement {
+    Resistor {
+        component_id: String,
+        a: usize,
+        b: usize,
+        resistance_ohms: f64,
+    },
+    Potentiometer {
+        component_id: String,
+        a: usize,
+        wiper: usize,
+        b: usize,
+        r_aw: f64,
+        r_wb: f64,
+    },
+    IdealVoltageSource {
+        component_id: String,
+        pos: usize,
+        neg: usize,
+        voltage_v: f64,
+        vsrc_idx: usize,
+    },
+    PracticalVoltageSource {
+        component_id: String,
+        pos: usize,
+        neg: usize,
+        internal_node: usize,
+        voltage_v: f64,
+        internal_resistance_ohms: f64,
+        vsrc_idx: usize,
+    },
+    CurrentSource {
+        component_id: String,
+        pos: usize,
+        neg: usize,
+        current_a: f64,
+    },
+    Capacitor {
+        component_id: String,
+        pos: usize,
+        neg: usize,
+        capacitance_f: f64,
+        initial_voltage_v: f64,
+    },
+    Switch {
+        component_id: String,
+        a: usize,
+        b: usize,
+        closed: bool,
+        r_on_ohms: f64,
+    },
+    Diode {
+        component_id: String,
+        anode: usize,
+        cathode: usize,
+        internal_node: usize,
+        params: DiodeModelParams,
+    },
+    ResistiveWire {
+        wire_id: String,
+        from: usize,
+        to: usize,
+        resistance_ohms: f64,
+    },
+    CurrentProbeWire {
+        wire_id: String,
+        from: usize,
+        to: usize,
+        vsrc_idx: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledCircuit {
+    /// Total electrical nodes including Node 0 (Ground). Non-ground nodes are 1..num_nodes.
+    pub num_nodes: usize,
+    /// Number of independent voltage-source current unknowns (ideal V sources + CurrentProbes).
+    pub num_vsrc: usize,
+    pub has_fatal_errors: bool,
+    pub diagnostics: Vec<Diagnostic>,
+    pub terminal_nodes: BTreeMap<String, usize>,
+    pub elements: Vec<CompiledElement>,
+    /// Wire IDs merged by Union-Find (`WireKind::Ideal`) whose individual currents are not
+    /// uniquely identifiable in general topologies without probes or physical wire resistance.
+    pub ideal_wire_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum CompilationMode {
+    Dc,
+    TransientInitClamp,
+    TransientStep,
+}
+
+/// Compiles the authoritative `CircuitGraph` into canonical MNA nodes, branches, and diagnostics.
+pub fn compile_graph(graph: &CircuitGraph, mode: CompilationMode) -> CompiledCircuit {
+    let mut diagnostics = Vec::new();
+    let mut has_fatal_errors = false;
+
+    let mut breadboards: HashMap<String, BreadboardKind> = HashMap::new();
+    let mut ground_terminals: Vec<String> = Vec::new();
+
+    for comp in &graph.components {
+        match &comp.kind {
+            ComponentKind::Breadboard { kind } => {
+                breadboards.insert(comp.id.clone(), *kind);
+            }
+            ComponentKind::Ground => {
+                ground_terminals.push(format!("{}:gnd", comp.id));
+            }
+            _ => {}
+        }
+    }
+
+    let resolve_group = |t: &TerminalRef| -> String {
+        if let Some(kind) = breadboards.get(&t.component_id) {
+            if let Some(grp) = breadboard_internal_group(&t.component_id, *kind, &t.pin_id) {
+                return grp;
+            }
+        }
+        t.key()
+    };
+
+    let mut uf = UnionFind::default();
+
+    // Canonicalize all ground terminals together
+    if let Some(first_gnd) = ground_terminals.first() {
+        for g in ground_terminals.iter().skip(1) {
+            uf.union(first_gnd, g);
+        }
+    }
+
+    // Track pin connectivity count to catch disconnected pins
+    let mut connected_pin_counts: HashMap<String, usize> = HashMap::new();
+    for w in &graph.wires {
+        *connected_pin_counts.entry(w.from.key()).or_insert(0) += 1;
+        *connected_pin_counts.entry(w.to.key()).or_insert(0) += 1;
+    }
+
+    // Merge ideal copper wires via Union-Find
+    let mut ideal_wire_ids = Vec::new();
+    for w in &graph.wires {
+        let g_from = resolve_group(&w.from);
+        let g_to = resolve_group(&w.to);
+        if matches!(w.kind, WireKind::Ideal) {
+            uf.union(&g_from, &g_to);
+            ideal_wire_ids.push(w.id.clone());
+        }
+    }
+
+    let ground_root = ground_terminals.first().map(|g| uf.find(g));
+    if ground_root.is_none() {
+        has_fatal_errors = true;
+        diagnostics.push(Diagnostic {
+            code: DiagnosticCode::FloatingNode,
+            severity: DiagnosticSeverity::Error,
+            message: "No Ground reference component exists in the circuit.".to_string(),
+            component_id: None,
+            node_id: None,
+        });
+    }
+
+    // Assign deterministic integer Node IDs (0 = Ground, 1.. = non-ground nodes)
+    let mut root_to_node: HashMap<String, usize> = HashMap::new();
+    if let Some(ref gr) = ground_root {
+        root_to_node.insert(gr.clone(), 0);
+    }
+    let mut next_node = 1usize;
+
+    let mut alloc_group_node = |group: &str| -> usize {
+        let root = uf.find(group);
+        if let Some(&id) = root_to_node.get(&root) {
+            return id;
+        }
+        let id = next_node;
+        next_node += 1;
+        root_to_node.insert(root, id);
+        id
+    };
+
+    let mut terminal_nodes = BTreeMap::new();
+    for comp in &graph.components {
+        for pin in comp.declared_pins() {
+            let tref = TerminalRef::new(&comp.id, pin);
+            let group = resolve_group(&tref);
+            let node = alloc_group_node(&group);
+            terminal_nodes.insert(tref.key(), node);
+
+            if !matches!(comp.kind, ComponentKind::Ground)
+                && connected_pin_counts.get(&tref.key()).copied().unwrap_or(0) == 0
+            {
+                diagnostics.push(Diagnostic {
+                    code: DiagnosticCode::DisconnectedComponent,
+                    severity: DiagnosticSeverity::Warning,
+                    message: format!("Pin '{}:{}' has no connected wire.", comp.id, pin),
+                    component_id: Some(comp.id.clone()),
+                    node_id: Some(node),
+                });
+            }
+        }
+    }
+
+    for w in &graph.wires {
+        for tref in [&w.from, &w.to] {
+            let group = resolve_group(tref);
+            let node = alloc_group_node(&group);
+            terminal_nodes.insert(tref.key(), node);
+        }
+    }
+
+    // Build compiled elements and internal nodes
+    let mut elements = Vec::new();
+    let mut num_vsrc = 0usize;
+    let mut ideal_voltage_edges: Vec<(usize, usize, f64, String)> = Vec::new();
+    let mut active_adj: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut used_nodes: BTreeSet<usize> = BTreeSet::new();
+
+    fn record_active_edge(
+        used_nodes: &mut BTreeSet<usize>,
+        active_adj: &mut HashMap<usize, Vec<usize>>,
+        u: usize,
+        v: usize,
+    ) {
+        used_nodes.insert(u);
+        used_nodes.insert(v);
+        active_adj.entry(u).or_default().push(v);
+        active_adj.entry(v).or_default().push(u);
+    }
+
+    for comp in &graph.components {
+        match &comp.kind {
+            ComponentKind::Ground | ComponentKind::Breadboard { .. } => {}
+            ComponentKind::Resistor { resistance_ohms } => {
+                let a = terminal_nodes[&format!("{}:a", comp.id)];
+                let b = terminal_nodes[&format!("{}:b", comp.id)];
+                if *resistance_ohms <= 0.0 || !resistance_ohms.is_finite() {
+                    has_fatal_errors = true;
+                    diagnostics.push(Diagnostic {
+                        code: DiagnosticCode::SingularMatrix,
+                        severity: DiagnosticSeverity::Error,
+                        message: format!(
+                            "Resistor '{}' has invalid resistance {} Ω.",
+                            comp.id, resistance_ohms
+                        ),
+                        component_id: Some(comp.id.clone()),
+                        node_id: None,
+                    });
+                }
+                record_active_edge(&mut used_nodes, &mut active_adj, a, b);
+                elements.push(CompiledElement::Resistor {
+                    component_id: comp.id.clone(),
+                    a,
+                    b,
+                    resistance_ohms: *resistance_ohms,
+                });
+            }
+            ComponentKind::Potentiometer {
+                total_resistance_ohms,
+                wiper_position,
+                end_resistance_ohms,
+            } => {
+                let a = terminal_nodes[&format!("{}:a", comp.id)];
+                let wiper = terminal_nodes[&format!("{}:wiper", comp.id)];
+                let b = terminal_nodes[&format!("{}:b", comp.id)];
+                let alpha = wiper_position.clamp(0.0, 1.0);
+                let r_end = end_resistance_ohms.max(1e-6);
+                let r_total = total_resistance_ohms.max(2.0 * r_end);
+                let r_aw = (alpha * r_total).max(r_end);
+                let r_wb = ((1.0 - alpha) * r_total).max(r_end);
+                record_active_edge(&mut used_nodes, &mut active_adj, a, wiper);
+                record_active_edge(&mut used_nodes, &mut active_adj, wiper, b);
+                elements.push(CompiledElement::Potentiometer {
+                    component_id: comp.id.clone(),
+                    a,
+                    wiper,
+                    b,
+                    r_aw,
+                    r_wb,
+                });
+            }
+            ComponentKind::VoltageSource {
+                voltage_v,
+                internal_resistance_ohms,
+            } => {
+                let pos = terminal_nodes[&format!("{}:pos", comp.id)];
+                let neg = terminal_nodes[&format!("{}:neg", comp.id)];
+                if let Some(r_int) = internal_resistance_ohms {
+                    let internal_node = next_node;
+                    next_node += 1;
+                    let vsrc_idx = num_vsrc;
+                    num_vsrc += 1;
+                    record_active_edge(&mut used_nodes, &mut active_adj, neg, internal_node);
+                    record_active_edge(&mut used_nodes, &mut active_adj, internal_node, pos);
+                    ideal_voltage_edges.push((
+                        internal_node,
+                        neg,
+                        *voltage_v,
+                        comp.id.clone(),
+                    ));
+                    elements.push(CompiledElement::PracticalVoltageSource {
+                        component_id: comp.id.clone(),
+                        pos,
+                        neg,
+                        internal_node,
+                        voltage_v: *voltage_v,
+                        internal_resistance_ohms: r_int.max(1e-9),
+                        vsrc_idx,
+                    });
+                } else {
+                    if pos == neg {
+                        if voltage_v.abs() > 1e-12 {
+                            has_fatal_errors = true;
+                            diagnostics.push(Diagnostic {
+                                code: DiagnosticCode::DirectShortCircuit,
+                                severity: DiagnosticSeverity::Error,
+                                message: format!(
+                                    "Direct short circuit across ideal voltage source '{}' ({} V).",
+                                    comp.id, voltage_v
+                                ),
+                                component_id: Some(comp.id.clone()),
+                                node_id: Some(pos),
+                            });
+                        } else {
+                            has_fatal_errors = true;
+                            diagnostics.push(Diagnostic {
+                                code: DiagnosticCode::InconsistentVoltageConstraint,
+                                severity: DiagnosticSeverity::Error,
+                                message: format!(
+                                    "Shorted 0V ideal voltage source '{}' creates an underdetermined current loop.",
+                                    comp.id
+                                ),
+                                component_id: Some(comp.id.clone()),
+                                node_id: Some(pos),
+                            });
+                        }
+                    } else {
+                        ideal_voltage_edges.push((pos, neg, *voltage_v, comp.id.clone()));
+                    }
+                    let vsrc_idx = num_vsrc;
+                    num_vsrc += 1;
+                    record_active_edge(&mut used_nodes, &mut active_adj, pos, neg);
+                    elements.push(CompiledElement::IdealVoltageSource {
+                        component_id: comp.id.clone(),
+                        pos,
+                        neg,
+                        voltage_v: *voltage_v,
+                        vsrc_idx,
+                    });
+                }
+            }
+            ComponentKind::CurrentSource { current_a } => {
+                let pos = terminal_nodes[&format!("{}:pos", comp.id)];
+                let neg = terminal_nodes[&format!("{}:neg", comp.id)];
+                record_active_edge(&mut used_nodes, &mut active_adj, pos, neg);
+                elements.push(CompiledElement::CurrentSource {
+                    component_id: comp.id.clone(),
+                    pos,
+                    neg,
+                    current_a: *current_a,
+                });
+            }
+            ComponentKind::Capacitor {
+                capacitance_f,
+                initial_voltage_v,
+            } => {
+                let pos = terminal_nodes[&format!("{}:pos", comp.id)];
+                let neg = terminal_nodes[&format!("{}:neg", comp.id)];
+                used_nodes.insert(pos);
+                used_nodes.insert(neg);
+                match mode {
+                    CompilationMode::Dc => {
+                        // In DC operating point, capacitor is an open circuit.
+                    }
+                    CompilationMode::TransientInitClamp => {
+                        if pos == neg {
+                            if initial_voltage_v.abs() > 1e-12 {
+                                has_fatal_errors = true;
+                                diagnostics.push(Diagnostic {
+                                    code: DiagnosticCode::DirectShortCircuit,
+                                    severity: DiagnosticSeverity::Error,
+                                    message: format!(
+                                        "Shorted capacitor '{}' has non-zero initial voltage {} V.",
+                                        comp.id, initial_voltage_v
+                                    ),
+                                    component_id: Some(comp.id.clone()),
+                                    node_id: Some(pos),
+                                });
+                            }
+                        } else {
+                            ideal_voltage_edges.push((
+                                pos,
+                                neg,
+                                *initial_voltage_v,
+                                format!("{}@t=0", comp.id),
+                            ));
+                        }
+                        let vsrc_idx = num_vsrc;
+                        num_vsrc += 1;
+                        record_active_edge(&mut used_nodes, &mut active_adj, pos, neg);
+                        elements.push(CompiledElement::IdealVoltageSource {
+                            component_id: comp.id.clone(),
+                            pos,
+                            neg,
+                            voltage_v: *initial_voltage_v,
+                            vsrc_idx,
+                        });
+                    }
+                    CompilationMode::TransientStep => {
+                        record_active_edge(&mut used_nodes, &mut active_adj, pos, neg);
+                        elements.push(CompiledElement::Capacitor {
+                            component_id: comp.id.clone(),
+                            pos,
+                            neg,
+                            capacitance_f: *capacitance_f,
+                            initial_voltage_v: *initial_voltage_v,
+                        });
+                    }
+                }
+            }
+            ComponentKind::SpstSwitch { closed, r_on_ohms }
+            | ComponentKind::PushButton {
+                pressed: closed,
+                r_on_ohms,
+            } => {
+                let a = terminal_nodes[&format!("{}:a", comp.id)];
+                let b = terminal_nodes[&format!("{}:b", comp.id)];
+                used_nodes.insert(a);
+                used_nodes.insert(b);
+                if *closed {
+                    record_active_edge(&mut used_nodes, &mut active_adj, a, b);
+                } else {
+                    diagnostics.push(Diagnostic {
+                        code: DiagnosticCode::OpenBranch,
+                        severity: DiagnosticSeverity::Info,
+                        message: format!("Switch/button '{}' is open (non-conducting).", comp.id),
+                        component_id: Some(comp.id.clone()),
+                        node_id: None,
+                    });
+                }
+                elements.push(CompiledElement::Switch {
+                    component_id: comp.id.clone(),
+                    a,
+                    b,
+                    closed: *closed,
+                    r_on_ohms: r_on_ohms.max(1e-6),
+                });
+            }
+            ComponentKind::Diode { params } | ComponentKind::Led { params } => {
+                let anode = terminal_nodes[&format!("{}:anode", comp.id)];
+                let cathode = terminal_nodes[&format!("{}:cathode", comp.id)];
+                let internal_node = next_node;
+                next_node += 1;
+                record_active_edge(&mut used_nodes, &mut active_adj, anode, internal_node);
+                record_active_edge(&mut used_nodes, &mut active_adj, internal_node, cathode);
+                elements.push(CompiledElement::Diode {
+                    component_id: comp.id.clone(),
+                    anode,
+                    cathode,
+                    internal_node,
+                    params: *params,
+                });
+            }
+        }
+    }
+
+    for w in &graph.wires {
+        let from = terminal_nodes[&w.from.key()];
+        let to = terminal_nodes[&w.to.key()];
+        match w.kind {
+            WireKind::Ideal => {}
+            WireKind::Resistive { resistance_ohms } => {
+                if resistance_ohms <= 0.0 || !resistance_ohms.is_finite() {
+                    has_fatal_errors = true;
+                    diagnostics.push(Diagnostic {
+                        code: DiagnosticCode::SingularMatrix,
+                        severity: DiagnosticSeverity::Error,
+                        message: format!(
+                            "Resistive wire '{}' has invalid resistance {} Ω.",
+                            w.id, resistance_ohms
+                        ),
+                        component_id: None,
+                        node_id: None,
+                    });
+                }
+                record_active_edge(&mut used_nodes, &mut active_adj, from, to);
+                elements.push(CompiledElement::ResistiveWire {
+                    wire_id: w.id.clone(),
+                    from,
+                    to,
+                    resistance_ohms,
+                });
+            }
+            WireKind::CurrentProbe => {
+                if from == to {
+                    has_fatal_errors = true;
+                    diagnostics.push(Diagnostic {
+                        code: DiagnosticCode::InconsistentVoltageConstraint,
+                        severity: DiagnosticSeverity::Error,
+                        message: format!(
+                            "CurrentProbe wire '{}' connects a single equipotential node (underdetermined ideal loop).",
+                            w.id
+                        ),
+                        component_id: None,
+                        node_id: Some(from),
+                    });
+                } else {
+                    ideal_voltage_edges.push((from, to, 0.0, format!("probe:{}", w.id)));
+                }
+                let vsrc_idx = num_vsrc;
+                num_vsrc += 1;
+                record_active_edge(&mut used_nodes, &mut active_adj, from, to);
+                elements.push(CompiledElement::CurrentProbeWire {
+                    wire_id: w.id.clone(),
+                    from,
+                    to,
+                    vsrc_idx,
+                });
+            }
+        }
+    }
+
+    // Check ideal voltage loops (both conflicting voltages and redundant 0V ideal loops).
+    check_ideal_voltage_loops(
+        &ideal_voltage_edges,
+        &mut diagnostics,
+        &mut has_fatal_errors,
+    );
+
+    // Check for floating nodes with no DC/active path to Ground (node 0).
+    if ground_root.is_some() {
+        let mut reachable: BTreeSet<usize> = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        reachable.insert(0);
+        queue.push_back(0);
+        while let Some(u) = queue.pop_front() {
+            if let Some(nbrs) = active_adj.get(&u) {
+                for &v in nbrs {
+                    if reachable.insert(v) {
+                        queue.push_back(v);
+                    }
+                }
+            }
+        }
+
+        for &n in &used_nodes {
+            if n != 0 && !reachable.contains(&n) {
+                has_fatal_errors = true;
+                diagnostics.push(Diagnostic {
+                    code: DiagnosticCode::FloatingNode,
+                    severity: DiagnosticSeverity::Error,
+                    message: format!(
+                        "Electrical node {n} has no conducting path to Ground."
+                    ),
+                    component_id: None,
+                    node_id: Some(n),
+                });
+            }
+        }
+    }
+
+    CompiledCircuit {
+        num_nodes: next_node,
+        num_vsrc,
+        has_fatal_errors,
+        diagnostics,
+        terminal_nodes,
+        elements,
+        ideal_wire_ids,
+    }
+}
+
+fn check_ideal_voltage_loops(
+    edges: &[(usize, usize, f64, String)],
+    diagnostics: &mut Vec<Diagnostic>,
+    has_fatal_errors: &mut bool,
+) {
+    let mut adj: HashMap<usize, Vec<(usize, f64, &str)>> = HashMap::new();
+    let mut nodes = BTreeSet::new();
+    for (pos, neg, dv, label) in edges {
+        nodes.insert(*pos);
+        nodes.insert(*neg);
+        // V(pos) - V(neg) = dv  => V(neg) = V(pos) - dv, V(pos) = V(neg) + dv
+        adj.entry(*pos).or_default().push((*neg, -*dv, label.as_str()));
+        adj.entry(*neg).or_default().push((*pos, *dv, label.as_str()));
+    }
+
+    let mut pot: HashMap<usize, f64> = HashMap::new();
+    let mut parent_edge: HashMap<usize, (usize, usize)> = HashMap::new();
+    // Track undirected edge indices via adjacency index to avoid flagging the tree parent edge
+    let mut adj_indexed: HashMap<usize, Vec<(usize, usize, f64, &str)>> = HashMap::new();
+    for (edge_idx, (pos, neg, dv, label)) in edges.iter().enumerate() {
+        adj_indexed
+            .entry(*pos)
+            .or_default()
+            .push((edge_idx, *neg, -*dv, label.as_str()));
+        adj_indexed
+            .entry(*neg)
+            .or_default()
+            .push((edge_idx, *pos, *dv, label.as_str()));
+    }
+    let _ = adj;
+
+    let mut seen_edges: BTreeSet<usize> = BTreeSet::new();
+    for start in nodes {
+        if pot.contains_key(&start) {
+            continue;
+        }
+        pot.insert(start, 0.0);
+        let mut q = VecDeque::new();
+        q.push_back(start);
+
+        while let Some(u) = q.pop_front() {
+            let pu = pot[&u];
+            if let Some(nbrs) = adj_indexed.get(&u) {
+                for &(edge_idx, v, delta, label) in nbrs {
+                    if !seen_edges.insert(edge_idx) {
+                        continue;
+                    }
+                    let expected_pv = pu + delta;
+                    if let Some(&existing_pv) = pot.get(&v) {
+                        let mismatch = (expected_pv - existing_pv).abs();
+                        *has_fatal_errors = true;
+                        let msg = if mismatch > 1e-9 {
+                            format!(
+                                "Conflicting ideal voltage constraint loop involving '{label}' (mismatch {mismatch:.6e} V)."
+                            )
+                        } else {
+                            format!(
+                                "Redundant ideal voltage loop involving '{label}' makes loop current underdetermined."
+                            )
+                        };
+                        diagnostics.push(Diagnostic {
+                            code: DiagnosticCode::InconsistentVoltageConstraint,
+                            severity: DiagnosticSeverity::Error,
+                            message: msg,
+                            component_id: None,
+                            node_id: Some(v),
+                        });
+                    } else {
+                        pot.insert(v, expected_pv);
+                        parent_edge.insert(v, (u, edge_idx));
+                        q.push_back(v);
+                    }
+                }
+            }
+        }
+    }
+}
