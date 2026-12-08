@@ -1,0 +1,6 @@
+[workspace]
+members = [
+  "crates/circuit-core",
+  "crates/circuit-wasm",
+]
+resolver = "2"

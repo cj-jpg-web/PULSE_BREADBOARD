@@ -6,6 +6,16 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "build:wasm": "wasm-pack build crates/circuit-wasm --target web --out-dir ../../src/platform/sim/wasm-pkg --no-pack",
+    "build:all": "npm run build:wasm && npm run build",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:browser": "node scripts/verify-browser-wasm.mjs",
+    "test:e2e": "node scripts/verify-studio-e2e.mjs",
+    "test:m1-5": "node scripts/verify-m1-5-acceptance.mjs",
+    "test:m2-1": "node scripts/verify-m2-1-diodes.mjs",
+    "test:m2-2": "node scripts/verify-m2-2-transistors.mjs",
+    "test:pulse": "node scripts/verify-pulse-v4-e2e.mjs",
     "preview": "vite preview"
   },
   "dependencies": {
@@ -15,11 +25,16 @@
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.4",
+    "@testing-library/jest-dom": "^8.0.0",
+    "@testing-library/react": "^16.3.3",
     "@types/react": "^19.1.2",
     "@types/react-dom": "^19.1.2",
     "@vitejs/plugin-react": "^4.4.1",
+    "jsdom": "^31.0.1",
+    "playwright-core": "^1.65.2",
     "tailwindcss": "^4.1.4",
     "typescript": "^5.8.3",
-    "vite": "^6.3.2"
+    "vite": "^6.3.2",
+    "vitest": "^5.1.2"
   }
 }

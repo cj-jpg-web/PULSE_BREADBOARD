@@ -1,248 +1,67 @@
-import { useEffect, useMemo, useState } from 'react';
-import { BasisModal } from './components/BasisModal';
-import { ComponentPopover, PartId } from './components/ComponentPopover';
-import { ScopeDrawer } from './components/ScopeDrawer';
-import { SideControlsDrawer } from './components/SideControlsDrawer';
-import { getSocketLabel } from './components/sockets';
-import { TopSimBar } from './components/TopSimBar';
-import { UnifiedCanvas, ViewOptions, ZoomZone } from './components/UnifiedCanvas';
-import { BenchWire, createDefaultWires, resolveWiresToCircuit } from './engine/netlist';
-import { DEFAULT_SIM_STATE, evaluateCircuit } from './engine/solver';
-import { SimFaultState } from './engine/types';
+import { useState } from 'react';
+import { CircuitBoard, Cpu } from 'lucide-react';
+import { LegacyPulseApp } from './LegacyPulseApp';
+import { CircuitStudioShell } from './platform/studio/CircuitStudioShell';
 
-export function App() {
-  const [state, setState] = useState<SimFaultState>(DEFAULT_SIM_STATE);
-  const [wires, setWires] = useState<BenchWire[]>(() => createDefaultWires());
-  const [wireColor, setWireColor] = useState<string>('#dc2626');
-  const [wireStart, setWireStart] = useState<string | null>(null);
-  const [selectedWireId, setSelectedWireId] = useState<string | null>(null);
+export type AppMode = 'studio' | 'legacy-pulse';
 
-  const [zoomZone, setZoomZone] = useState<ZoomZone>('all');
-  const [zoomResetSeq, setZoomResetSeq] = useState(0);
-  const [selectedPart, setSelectedPart] = useState<PartId | null>(null);
-  const [viewOpts, setViewOpts] = useState<ViewOptions>({
-    showSideControls: false,
-    showDiagnostics: false,
-    showLabels: true,
-    showContinuity: true,
-  });
-  const [oledPage, setOledPage] = useState(1);
-  const [ghostPressed, setGhostPressed] = useState(false);
-  const [basisId, setBasisId] = useState<string | null>(null);
+interface AppProps {
+  initialMode?: AppMode;
+}
 
-  // Netlist Union-Find evaluation merges user copper wiring with component states
-  const resolved = useMemo(() => resolveWiresToCircuit(state, wires), [state, wires]);
-
-  const { result: rawResult, damagePatch } = useMemo(
-    () => evaluateCircuit(resolved.effectiveState, oledPage, ghostPressed),
-    [resolved.effectiveState, oledPage, ghostPressed]
-  );
-
-  const result = useMemo(() => {
-    const mergedDiags = [...resolved.wireDiagnostics, ...rawResult.diagnostics];
-    return { ...rawResult, diagnostics: mergedDiags };
-  }, [resolved.wireDiagnostics, rawResult]);
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setSelectedPart(null);
-        setWireStart(null);
-        setSelectedWireId(null);
-      } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedWireId) {
-        setWires((prev) => prev.filter((w) => w.id !== selectedWireId));
-        setSelectedWireId(null);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [selectedWireId]);
-
-  useEffect(() => {
-    const keys = Object.keys(damagePatch) as (keyof SimFaultState)[];
-    if (keys.length === 0) return;
-    const needsUpdate = keys.some((k) => state[k] !== damagePatch[k]);
-    if (needsUpdate) {
-      setState((prev) => ({ ...prev, ...damagePatch }));
-    }
-  }, [damagePatch, state]);
-
-  useEffect(() => {
-    if (state.simRunning && !resolved.effectiveState.rPullupsPresent && result.i2cBusHealthy) {
-      const t = setInterval(() => {
-        setGhostPressed(true);
-        setOledPage((p) => (p % 4) + 1);
-        setTimeout(() => setGhostPressed(false), 250);
-      }, 1700);
-      return () => clearInterval(t);
-    }
-    setGhostPressed(false);
-  }, [state.simRunning, resolved.effectiveState.rPullupsPresent, result.i2cBusHealthy]);
-
-  const patch = (next: Partial<SimFaultState>) =>
-    setState((prev) => ({ ...prev, ...next }));
-
-  const repairBurnedParts = () =>
-    setState((prev) => ({
-      ...prev,
-      burnedD17: false,
-      burnedAp63203: false,
-      burnedOled: false,
-      blownF1: false,
-      blownFAc: false,
-      blownFMainL: false,
-      blownFMainN: false,
-      f1Intact: true,
-      fAcIntact: true,
-      fMainLIntact: true,
-      fMainNIntact: true,
-    }));
-
-  const resetNominal = () => {
-    setState({ ...DEFAULT_SIM_STATE, simRunning: true });
-    setWires(createDefaultWires());
-    setWireStart(null);
-    setSelectedWireId(null);
-    setSelectedPart(null);
-    setOledPage(1);
-  };
-
-  const handleStartOrFinishWire = (socketId: string) => {
-    if (!wireStart) {
-      setWireStart(socketId);
-      return;
-    }
-    if (wireStart === socketId) {
-      setWireStart(null);
-      return;
-    }
-    const newWire: BenchWire = {
-      id: `user-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-      from: wireStart,
-      to: socketId,
-      color: wireColor,
-      width: 3.2,
-      kind: 'signal',
-    };
-    setWires((prev) => [...prev, newWire]);
-    setWireStart(null);
-  };
-
-  const handleSetWireColor = (color: string) => {
-    setWireColor(color);
-    if (selectedWireId) {
-      setWires((prev) => prev.map((w) => (w.id === selectedWireId ? { ...w, color } : w)));
-    }
-  };
-
-  const handleDeleteSelectedWire = () => {
-    if (!selectedWireId) return;
-    setWires((prev) => prev.filter((w) => w.id !== selectedWireId));
-    setSelectedWireId(null);
-  };
-
-  const handlePressButton = (btn: 'up' | 'select' | 'down') => {
-    if (!state.simRunning || !result.i2cBusHealthy) return;
-    if (btn === 'down') setOledPage((p) => (p % 4) + 1);
-    else if (btn === 'up') setOledPage((p) => ((p - 2 + 4) % 4) + 1);
-    else setOledPage(1);
-  };
-
-  const handleToggleLoad = (target: 'fan' | 'kettle') => {
-    const hasFan = state.loadPreset === 'fan' || state.loadPreset === 'both';
-    const hasKettle = state.loadPreset === 'kettle' || state.loadPreset === 'both';
-    const nextFan = target === 'fan' ? !hasFan : hasFan;
-    const nextKettle = target === 'kettle' ? !hasKettle : hasKettle;
-    const nextPreset: SimFaultState['loadPreset'] =
-      nextFan && nextKettle ? 'both' : nextFan ? 'fan' : nextKettle ? 'kettle' : 'idle';
-    patch({ loadPreset: nextPreset });
-  };
+export function App({ initialMode = 'studio' }: AppProps) {
+  const [mode, setMode] = useState<AppMode>(initialMode);
 
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden bg-white text-slate-900">
-      <TopSimBar
-        state={resolved.effectiveState}
-        res={result}
-        zoomZone={zoomZone}
-        viewOpts={viewOpts}
-        wireColor={wireColor}
-        wireStartLabel={wireStart ? getSocketLabel(wireStart) : null}
-        selectedWireId={selectedWireId}
-        onSetWireColor={handleSetWireColor}
-        onDeleteSelectedWire={handleDeleteSelectedWire}
-        onStripWires={() => {
-          setWires([]);
-          setWireStart(null);
-          setSelectedWireId(null);
-        }}
-        onRestoreWires={() => {
-          setWires(createDefaultWires());
-          setWireStart(null);
-          setSelectedWireId(null);
-        }}
-        onToggleSim={() => patch({ simRunning: !state.simRunning })}
-        onSelectZoom={(z) => {
-          setZoomZone(z);
-          setZoomResetSeq((s) => s + 1);
-        }}
-        onSetViewOpts={setViewOpts}
-        onRepair={repairBurnedParts}
-        onResetNominal={resetNominal}
-      />
+      <nav
+        aria-label="Platform Mode Switcher"
+        className="z-50 flex h-10 shrink-0 items-center justify-between border-b border-slate-200 bg-slate-50 px-3"
+      >
+        <div className="flex items-center gap-2">
+          <span className="text-xs font-extrabold tracking-tight text-slate-900">
+            PULSE Platform
+          </span>
+          <span className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-500">
+            {mode === 'studio' ? 'Circuit Studio' : 'Legacy PULSE v4'}
+          </span>
+        </div>
 
-      <main className="relative flex-1 overflow-hidden">
-        <UnifiedCanvas
-          state={resolved.effectiveState}
-          res={result}
-          wires={wires}
-          wireColor={wireColor}
-          wireStart={wireStart}
-          selectedWireId={selectedWireId}
-          zoomZone={zoomZone}
-          zoomResetSeq={zoomResetSeq}
-          selectedPart={selectedPart}
-          viewOpts={viewOpts}
-          onSelectPart={setSelectedPart}
-          onSelectWire={setSelectedWireId}
-          onStartOrFinishWire={handleStartOrFinishWire}
-          onPressButton={handlePressButton}
-          onToggleLoad={handleToggleLoad}
-        />
+        <div className="flex items-center gap-1 rounded-lg border border-slate-200 bg-white p-0.5">
+          <button
+            type="button"
+            onClick={() => setMode('studio')}
+            aria-pressed={mode === 'studio'}
+            className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold transition ${
+              mode === 'studio'
+                ? 'bg-sky-600 text-white shadow-xs'
+                : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+            }`}
+          >
+            <Cpu className="h-3.5 w-3.5" /> Circuit Studio
+          </button>
+          <button
+            type="button"
+            onClick={() => setMode('legacy-pulse')}
+            aria-pressed={mode === 'legacy-pulse'}
+            className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold transition ${
+              mode === 'legacy-pulse'
+                ? 'bg-emerald-600 text-white shadow-xs'
+                : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900'
+            }`}
+          >
+            <CircuitBoard className="h-3.5 w-3.5" /> Legacy PULSE v4
+          </button>
+        </div>
+      </nav>
 
-        <ComponentPopover
-          partId={selectedPart}
-          state={resolved.effectiveState}
-          res={result}
-          oledPage={oledPage}
-          onSetOledPage={setOledPage}
-          onPatch={patch}
-          onRepair={repairBurnedParts}
-          onClose={() => setSelectedPart(null)}
-          onShowBasis={setBasisId}
-        />
-
-        <SideControlsDrawer
-          open={viewOpts.showSideControls}
-          state={resolved.effectiveState}
-          res={result}
-          onClose={() => setViewOpts({ ...viewOpts, showSideControls: false })}
-          onPatch={patch}
-          onSelectPart={setSelectedPart}
-          onShowBasis={setBasisId}
-        />
-      </main>
-
-      <ScopeDrawer
-        open={viewOpts.showDiagnostics}
-        state={resolved.effectiveState}
-        res={result}
-        onClose={() => setViewOpts({ ...viewOpts, showDiagnostics: false })}
-        onPatch={patch}
-        onResetNominal={resetNominal}
-        onShowBasis={setBasisId}
-      />
-
-      <BasisModal basisId={basisId} onClose={() => setBasisId(null)} />
+      <div className="min-h-0 flex-1 overflow-hidden">
+        {mode === 'studio' ? (
+          <CircuitStudioShell onOpenLegacyPulse={() => setMode('legacy-pulse')} />
+        ) : (
+          <LegacyPulseApp />
+        )}
+      </div>
     </div>
   );
 }
